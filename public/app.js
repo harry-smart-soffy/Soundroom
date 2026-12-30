@@ -14,18 +14,22 @@ function copyText(t, btn) { navigator.clipboard.writeText(t).then(() => { if (bt
 function home() {
   app.innerHTML = `
   <h1>Church live meeting, made simple.</h1>
-  <p>Create a room, share one link, preach live, then polish &amp; share the recording — all in one place. No account, no Google sign-in.</p>
+  <p>Create a room, share one link, meet every branch on video, preach live, then polish &amp; share the recording — all in one place. No account, no Google sign-in.</p>
   <div class="card"><h2>🎙️ Host a meeting</h2>
     <label>Meeting title</label><input id="title" placeholder="Sunday Morning Service" value="Sunday Service">
     <div class="row"><div><label>Host / Pastor name</label><input id="host" placeholder="Pastor …"></div>
     <div><label>Church name</label><input id="church" placeholder="Church name"></div></div>
+    <label>Meeting mode</label>
+    <select id="mode"><option value="meeting">🎥 Meeting — everyone can turn on camera &amp; mic</option>
+    <option value="broadcast">📺 Broadcast — host only, others watch/listen</option></select>
+    <label class="check"><input type="checkbox" id="locked"> Lock room (host admits people from waiting room)</label>
     <label class="check"><input type="checkbox" id="rec" checked> Record the meeting on the server (download after)</label>
     <button id="create">Create room</button><p class="small" id="msg"></p>
     <div id="created"></div>
   </div>
   <div class="card"><h2>🔊 Join a meeting</h2>
     <label>Room code (from the host)</label><input id="code" placeholder="e.g. K7P2QX" style="text-transform:uppercase">
-    <button class="secondary" id="join">Join as listener</button>
+    <button class="secondary" id="join">Join meeting</button>
   </div>
   <div class="card"><h2>🎚️ Recording studio</h2>
     <p>Trim, mark scriptures, clean volume, fade, and export MP3 / WAV / M4A / small WhatsApp MP3 — from a meeting recording or any audio file.</p>
@@ -40,7 +44,8 @@ function home() {
     try {
       const r = await api('/api/rooms', { method: 'POST', body: JSON.stringify({
         title: document.getElementById('title').value, host: document.getElementById('host').value,
-        church: document.getElementById('church').value, recording: document.getElementById('rec').checked }) });
+        church: document.getElementById('church').value, recording: document.getElementById('rec').checked,
+        mode: document.getElementById('mode').value, locked: document.getElementById('locked').checked }) });
       const join = location.origin + r.joinPath;
       const hostUrl = location.origin + r.hostPath + '#token=' + r.token;
       localStorage.setItem('sr-host-' + r.id, r.token);
@@ -67,10 +72,12 @@ async function listen(id) {
   app.innerHTML = `<div class="card"><h2 id="t">Loading room ${esc(id)}…</h2>
     <p id="meta" class="small"></p><p><span class="badge" id="status">…</span>
     <span class="badge" id="listeners"></span></p>
-    <div id="waiting"><p>⏳ Waiting room — the host has not started yet. Stay on this page; it will update automatically.</p></div>
+    <div id="meetingBox"></div>
+    <details><summary><b>🔊 Listen only (low data, no camera)</b></summary>
+    <div id="waiting"><p>⏳ Waiting — the host has not started the live broadcast yet. Stay on this page; it will update automatically.</p></div>
     <button id="play" class="live" disabled>▶ Play live</button>
     <audio id="audio" controls playsinline></audio>
-    <p class="small">Tip: if sound stops, tap Play again. Live sound is a few seconds behind real time.</p></div>`;
+    <p class="small">Tip: if sound stops, tap Play again. Live sound is a few seconds behind real time.</p></details></div>`;
   const audio = document.getElementById('audio'); const playBtn = document.getElementById('play');
   let hls = null, room = null;
   function attach() {
@@ -89,12 +96,15 @@ async function listen(id) {
     const st = document.getElementById('status');
     st.textContent = r.status === 'live' ? '🔴 LIVE' : r.status === 'ended' ? 'Meeting ended' : 'Waiting to start';
     st.className = 'badge' + (r.status === 'live' ? ' live' : '');
-    document.getElementById('listeners').textContent = '👥 ' + r.listeners + ' listening';
+    document.getElementById('listeners').textContent = '👥 ' + (r.participants || 0) + ' in meeting • ' + r.listeners + ' listening';
     document.getElementById('waiting').style.display = r.status === 'live' ? 'none' : 'block';
     if (r.status === 'ended') document.getElementById('waiting').innerHTML = '<p>🙏 This meeting has ended. Thank you for joining.</p>';
     playBtn.disabled = r.status !== 'live';
   }
-  try { render(await api('/api/rooms/' + id)); }
+  try { const first = await api('/api/rooms/' + id); render(first);
+    window.SoundRoomMeeting.mount(document.getElementById('meetingBox'),
+      { roomId: id, role: 'participant', room: first });
+  }
   catch (e) { document.getElementById('t').textContent = '⚠️ ' + e.message; return; }
   const es = new EventSource('/api/rooms/' + id + '/events');
   es.onmessage = ev => render(JSON.parse(ev.data));
@@ -128,6 +138,9 @@ async function host(id) {
       <p>Listener link (safe to share): <code>${esc(join)}</code>
       <button class="secondary" id="cpJoin">Copy</button>
       <button class="secondary" id="cpShare">Copy WhatsApp share text</button></p>
+      <div class="card"><div id="hostMeeting"></div>
+      <p class="small">Join the video meeting here so branches can see and hear each other.
+      “Go live” below also sends your voice to listen-only people and records it on the server.</p></div>
       <div class="card"><h2>🎤 Microphone test</h2>
         <button id="micBtn">Turn on microphone</button>
         <button class="secondary" id="camBtn">Camera preview (optional)</button>
@@ -169,7 +182,7 @@ async function host(id) {
       const st = $('status');
       st.textContent = r.status === 'live' ? '🔴 LIVE' : r.status === 'ended' ? 'Ended' : 'Waiting';
       st.className = 'badge' + (r.status === 'live' ? ' live' : '');
-      $('listeners').textContent = '👥 ' + r.listeners + ' listening';
+      $('listeners').textContent = '👥 ' + (r.participants || 0) + ' in meeting • ' + r.listeners + ' listening';
       $('markers').innerHTML = r.markers.map(mk =>
         `<div class="marker"><code>${fmt(mk.time)}</code><span>${esc(mk.label)}</span>
          <button class="secondary" data-del="${esc(mk.id)}">Delete</button></div>`).join('') || '<p class="small">No markers yet.</p>';
@@ -182,7 +195,8 @@ async function host(id) {
     es.onmessage = ev => renderRoom(JSON.parse(ev.data));
 
     async function ensureMic(withCam) {
-      if (stream && (!withCam || stream.getVideoTracks().length)) return;
+      if (stream && dest && (!withCam || stream.getVideoTracks().length))
+        return new MediaStream([...dest.stream.getAudioTracks(), ...stream.getVideoTracks()]);
       const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: !!withCam });
       if (stream) stream.getTracks().forEach(t => t.stop());
       stream = s;
@@ -201,6 +215,7 @@ async function host(id) {
       }
       $('test5').disabled = false; $('mute').disabled = false; $('goLive').disabled = false;
       $('micMsg').textContent = '✅ Microphone on. Speak to test the level.';
+      return new MediaStream([...dest.stream.getAudioTracks(), ...stream.getVideoTracks()]);
     }
     $('micBtn').onclick = async () => { try { await ensureMic(false); } catch (e) { $('micMsg').textContent = '⚠️ Mic blocked: ' + e.message + ' — allow microphone permission in the browser.'; } };
     $('camBtn').onclick = async () => { try { await ensureMic(true); $('audioOnly').checked = false; $('cam').style.display = 'block'; } catch (e) { $('micMsg').textContent = '⚠️ Camera/mic blocked: ' + e.message; } };
@@ -275,6 +290,11 @@ async function host(id) {
         $('recMsg').textContent = '';
       } catch (e) { $('recMsg').textContent = '⚠️ ' + e.message; }
     };
+    window.SoundRoomMeeting.mount($('hostMeeting'), {
+      roomId: id, role: 'host', token, room,
+      defaultName: room.host || 'Host', defaultBranch: room.church || '',
+      acquireMedia: async ({ video }) => ensureMic(!!video),
+    });
   }
 }
 
@@ -317,7 +337,7 @@ function studio(box, preset = {}) {
     <p class="small">Trim = set a selection, then Export. Clip around a marker: click “Clip ±30s” on the marker. Chapters are written into MP3/M4A exports.</p>
     <p class="small" id="expMsg"></p>
     <div class="card"><h3>🗺️ Coming next (roadmap)</h3>
-    <p class="small">Automatic transcript, sermon highlights &amp; scripture detection, multi-speaker rooms, camera broadcast to listeners, permanent cloud storage, and host accounts. These need extra services/keys, so they are not faked in this version.</p></div>
+    <p class="small">Automatic transcript, sermon highlights &amp; scripture detection, TURN relay for strict networks, permanent cloud storage, and host accounts. These need extra services/keys, so they are not faked in this version.</p></div>
   </div>`;
   const $ = x => box.querySelector('#' + x);
   let blob = preset.blob || null, duration = 0, peaks = [];

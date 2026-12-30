@@ -18,6 +18,8 @@ fs.mkdirSync(DATA, { recursive: true });
 
 const rooms = new Map(); // id -> room
 const sseClients = new Map(); // id -> Set<res>
+const peers = new Map(); // room id -> Map peerId -> peer (runtime only, never persisted)
+const roomRuntime = new Map(); // room id -> { spotlightId }
 
 function sha(s) { return crypto.createHash('sha256').update(String(s)).digest('hex'); }
 function randId() {
@@ -26,10 +28,20 @@ function randId() {
   return id;
 }
 function roomDir(id) { return path.join(DATA, 'rooms', id); }
+function peerList(id) {
+  return [...(peers.get(id) || new Map()).values()].map(p => ({
+    id: p.id, name: p.name, branch: p.branch, role: p.role, mic: p.mic, camera: p.camera,
+    hand: p.hand, screen: p.screen, admitted: p.admitted, joinedAt: p.joinedAt }));
+}
 function publicRoom(r) {
+  const list = peerList(r.id);
   return { id: r.id, title: r.title, host: r.host, church: r.church, status: r.status,
+    mode: r.mode || 'meeting', locked: !!r.locked,
     recording: r.recording, createdAt: r.createdAt, startedAt: r.startedAt, endedAt: r.endedAt,
-    listeners: (sseClients.get(r.id) || new Set()).size, hasRecording: !!(r.recordingFile && fs.existsSync(r.recordingFile)),
+    listeners: (sseClients.get(r.id) || new Set()).size,
+    participants: list.filter(p => p.admitted).length,
+    waiting: list.filter(p => !p.admitted).length,
+    hasRecording: !!(r.recordingFile && fs.existsSync(r.recordingFile)),
     markers: r.markers, take: r.take };
 }
 function saveRoom(r) {
@@ -44,6 +56,8 @@ function loadRooms() {
   for (const id of fs.readdirSync(base)) {
     try { const r = JSON.parse(fs.readFileSync(path.join(base, id, 'room.json'), 'utf8'));
       if (r.status === 'live') r.status = 'ended';
+      r.mode = r.mode === 'broadcast' ? 'broadcast' : 'meeting';
+      r.locked = !!r.locked;
       rooms.set(r.id, r); } catch {}
   }
 }
@@ -103,41 +117,183 @@ function stopPipeline(r) {
 }
 
 /* ---------- WebSocket (minimal RFC6455 server) ---------- */
-function handleUpgrade(req, socket) {
-  const url = new URL(req.url, 'http://x');
-  const m = url.pathname.match(/^\/ws\/host\/([A-Z0-9]+)$/);
+function wsAccept(req, socket) {
   const key = req.headers['sec-websocket-key'];
-  if (!m || !key) { socket.destroy(); return; }
-  const r = rooms.get(m[1]);
-  if (!r || !isHost(r, url.searchParams.get('token'))) { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return; }
+  if (!key) { socket.destroy(); return false; }
   const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
   socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
     `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
-  if (r.ffmpeg) stopPipeline(r);
-  const ff = startPipeline(r);
-  r.status = 'live'; r.startedAt = Date.now(); r.endedAt = null; saveRoom(r); broadcast(r.id);
-  let buf = Buffer.alloc(0);
+  return true;
+}
+function wsSend(socket, text) {
+  if (socket.destroyed || !socket.writable) return;
+  const payload = Buffer.from(text);
+  let head;
+  if (payload.length < 126) head = Buffer.from([0x81, payload.length]);
+  else if (payload.length < 65536) { head = Buffer.alloc(4); head[0] = 0x81; head[1] = 126; head.writeUInt16BE(payload.length, 2); }
+  else { head = Buffer.alloc(10); head[0] = 0x81; head[1] = 127; head.writeBigUInt64BE(BigInt(payload.length), 2); }
+  try { socket.write(Buffer.concat([head, payload])); } catch {}
+}
+function wsParse(socket, onFrame, onClose) {
+  let buf = Buffer.alloc(0); let fragments = [];
   socket.on('data', chunk => {
     buf = Buffer.concat([buf, chunk]);
     while (buf.length >= 2) {
+      const fin = (buf[0] & 0x80) !== 0;
       const opcode = buf[0] & 0x0f; const masked = (buf[1] & 0x80) !== 0;
       let len = buf[1] & 0x7f; let off = 2;
       if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
       else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+      if (len > 8 * 1024 * 1024) { socket.destroy(); return; }
       const maskLen = masked ? 4 : 0;
       if (buf.length < off + maskLen + len) return;
       let payload = buf.subarray(off + maskLen, off + maskLen + len);
       if (masked) { const mask = buf.subarray(off, off + 4); payload = Buffer.from(payload.map((b, i) => b ^ mask[i % 4])); }
       buf = buf.subarray(off + maskLen + len);
-      if (opcode === 0x8) { socket.end(); return; }
-      else if (opcode === 0x9) { socket.write(Buffer.from([0x8a, 0])); }
-      else if (opcode === 0x2 || opcode === 0x0 || opcode === 0x1) {
-        if (opcode !== 0x1 && ff.stdin.writable) ff.stdin.write(payload);
-      }
+      if (opcode === 0x8) { try { socket.end(); } catch {} if (onClose) onClose(); return; }
+      else if (opcode === 0x9) { try { socket.write(Buffer.from([0x8a, 0])); } catch {} }
+      else if (opcode === 0x0) { fragments.push(payload); if (fin) { onFrame(0x1, Buffer.concat(fragments)); fragments = []; } }
+      else if (fin) onFrame(opcode, payload);
+      else fragments = [payload];
     }
   });
-  const done = () => { if (r.ffmpeg === ff) stopPipeline(r); };
-  socket.on('close', done); socket.on('error', done);
+  socket.on('close', () => { if (onClose) onClose(); });
+  socket.on('error', () => { if (onClose) onClose(); });
+}
+
+/* ---------- Meeting signaling (WebRTC mesh) ---------- */
+function runtime(id) {
+  if (!roomRuntime.has(id)) roomRuntime.set(id, { spotlightId: null });
+  return roomRuntime.get(id);
+}
+function sendPeer(peer, obj) { wsSend(peer.socket, JSON.stringify(obj)); }
+function rosterMsg(r, selfId) {
+  return { type: 'roster', selfId, room: publicRoom(r), peers: peerList(r.id),
+    spotlightId: runtime(r.id).spotlightId };
+}
+function broadcastRoster(r) {
+  for (const peer of (peers.get(r.id) || new Map()).values()) {
+    const msg = rosterMsg(r, peer.id);
+    if (!peer.admitted) msg.peers = msg.peers.filter(p => p.id === peer.id);
+    sendPeer(peer, msg);
+  }
+  broadcast(r.id);
+}
+function broadcastMeeting(r, obj, exceptId) {
+  for (const peer of (peers.get(r.id) || new Map()).values())
+    if (peer.admitted && peer.id !== exceptId) sendPeer(peer, obj);
+}
+function handleMeetingSocket(req, socket, url, r) {
+  const q = url.searchParams;
+  const role = q.get('role') === 'host' && isHost(r, q.get('token')) ? 'host' : 'participant';
+  if (q.get('role') === 'host' && role !== 'host') {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return;
+  }
+  if (!wsAccept(req, socket)) return;
+  if (!peers.has(r.id)) peers.set(r.id, new Map());
+  const map = peers.get(r.id);
+  let peerId = clean(q.get('peerId'), 40).replace(/[^\w-]/g, '');
+  if (!peerId || map.has(peerId)) peerId = crypto.randomBytes(8).toString('hex');
+  const peer = { id: peerId, socket, role,
+    name: clean(q.get('name'), 60) || (role === 'host' ? (r.host || 'Host') : 'Guest'),
+    branch: clean(q.get('branch'), 60) || (role === 'host' ? r.church : ''),
+    mic: q.get('mic') === '1', camera: q.get('camera') === '1',
+    hand: false, screen: false,
+    admitted: role === 'host' || !r.locked, joinedAt: Date.now() };
+  map.set(peerId, peer);
+  sendPeer(peer, { type: 'welcome', selfId: peerId, role, admitted: peer.admitted });
+  broadcastRoster(r);
+  let closed = false;
+  const cleanup = () => {
+    if (closed) return; closed = true;
+    if (map.get(peerId) === peer) map.delete(peerId);
+    if (runtime(r.id).spotlightId === peerId) runtime(r.id).spotlightId = null;
+    broadcastMeeting(r, { type: 'peer-left', peerId });
+    broadcastRoster(r);
+  };
+  wsParse(socket, (opcode, payload) => {
+    if (opcode !== 0x1) return;
+    let msg; try { msg = JSON.parse(payload.toString()); } catch { return; }
+    if (!msg || typeof msg.type !== 'string') return;
+    if (msg.type === 'ping') { sendPeer(peer, { type: 'pong', t: msg.t }); return; }
+    if (!peer.admitted && msg.type !== 'leave') {
+      sendPeer(peer, { type: 'waiting', message: 'Waiting for the host to admit you.' }); return;
+    }
+    switch (msg.type) {
+      case 'signal': {
+        const target = map.get(String(msg.to || ''));
+        if (target && target.admitted) sendPeer(target, { type: 'signal', from: peerId, data: msg.data });
+        break;
+      }
+      case 'state': {
+        if (typeof msg.mic === 'boolean') peer.mic = msg.mic;
+        if (typeof msg.camera === 'boolean') peer.camera = msg.camera;
+        if (typeof msg.hand === 'boolean') peer.hand = msg.hand;
+        if (typeof msg.screen === 'boolean') peer.screen = msg.screen;
+        broadcastRoster(r); break;
+      }
+      case 'chat': {
+        const text = clean(msg.text, 500); if (!text) break;
+        broadcastMeeting(r, { type: 'chat', from: peerId, name: peer.name, branch: peer.branch, text, at: Date.now() });
+        break;
+      }
+      case 'reaction': {
+        const emoji = clean(msg.emoji, 8); if (!emoji) break;
+        broadcastMeeting(r, { type: 'reaction', from: peerId, name: peer.name, emoji, at: Date.now() });
+        break;
+      }
+      case 'host-control': {
+        if (peer.role !== 'host') { sendPeer(peer, { type: 'error', message: 'Host controls only.' }); break; }
+        const action = String(msg.action || '');
+        const target = map.get(String(msg.target || ''));
+        if (action === 'set-mode') {
+          r.mode = msg.mode === 'broadcast' ? 'broadcast' : 'meeting';
+          saveRoom(r); broadcastRoster(r);
+          broadcastMeeting(r, { type: 'mode', mode: r.mode });
+        } else if (action === 'set-locked') {
+          r.locked = !!msg.locked; saveRoom(r); broadcastRoster(r);
+        } else if (action === 'spotlight') {
+          runtime(r.id).spotlightId = target ? target.id : null; broadcastRoster(r);
+        } else if (target && ['mute', 'ask-unmute', 'camera-off', 'remove', 'admit'].includes(action)) {
+          if (action === 'admit') {
+            target.admitted = true; sendPeer(target, { type: 'admitted' }); broadcastRoster(r);
+          } else if (action === 'remove') {
+            sendPeer(target, { type: 'removed', message: 'The host removed you from this meeting.' });
+            try { target.socket.end(); } catch {}
+            if (map.get(target.id) === target) map.delete(target.id);
+            broadcastMeeting(r, { type: 'peer-left', peerId: target.id }); broadcastRoster(r);
+          } else {
+            sendPeer(target, { type: 'control', action, from: peerId });
+          }
+        }
+        break;
+      }
+      case 'leave': cleanup(); try { socket.end(); } catch {} break;
+    }
+  }, cleanup);
+}
+
+function handleUpgrade(req, socket) {
+  const url = new URL(req.url, 'http://x');
+  let m = url.pathname.match(/^\/ws\/room\/([A-Z0-9]+)$/);
+  if (m) {
+    const r = rooms.get(m[1]);
+    if (!r) { socket.write('HTTP/1.1 404 Not Found\r\n\r\n'); socket.destroy(); return; }
+    handleMeetingSocket(req, socket, url, r); return;
+  }
+  m = url.pathname.match(/^\/ws\/host\/([A-Z0-9]+)$/);
+  if (!m) { socket.destroy(); return; }
+  const r = rooms.get(m[1]);
+  if (!r || !isHost(r, url.searchParams.get('token'))) { socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return; }
+  if (!wsAccept(req, socket)) return;
+  if (r.ffmpeg) stopPipeline(r);
+  const ff = startPipeline(r);
+  r.status = 'live'; r.startedAt = Date.now(); r.endedAt = null; saveRoom(r); broadcast(r.id);
+  let doneOnce = false;
+  const done = () => { if (!doneOnce) { doneOnce = true; if (r.ffmpeg === ff) stopPipeline(r); } };
+  wsParse(socket, (opcode, payload) => {
+    if (opcode !== 0x1 && ff.stdin.writable) ff.stdin.write(payload);
+  }, done);
 }
 
 /* ---------- export / studio processing ---------- */
@@ -248,6 +404,7 @@ const server = http.createServer(async (req, res) => {
       const title = clean(b.title) || 'Church Live Meeting';
       const token = crypto.randomBytes(24).toString('hex');
       const r = { id: randId(), title, host: clean(b.host, 80), church: clean(b.church, 80),
+        mode: b.mode === 'broadcast' ? 'broadcast' : 'meeting', locked: !!b.locked,
         recording: b.recording !== false, status: 'waiting', createdAt: Date.now(), startedAt: null, endedAt: null,
         tokenHash: sha(token), hostCode: String(crypto.randomInt(100000, 1000000)), markers: [], take: 0, recordingFile: null };
       rooms.set(r.id, r); saveRoom(r);
@@ -274,10 +431,13 @@ const server = http.createServer(async (req, res) => {
       if (sub === '/settings' && req.method === 'POST') {
         if (typeof body.recording === 'boolean' && r.status !== 'live') r.recording = body.recording;
         if (body.title) r.title = clean(body.title);
-        saveRoom(r); broadcast(r.id); return json(res, 200, publicRoom(r));
+        if (body.mode === 'meeting' || body.mode === 'broadcast') r.mode = body.mode;
+        if (typeof body.locked === 'boolean') r.locked = body.locked;
+        saveRoom(r); broadcastRoster(r); return json(res, 200, publicRoom(r));
       }
       if (sub === '/end' && req.method === 'POST') {
-        stopPipeline(r); r.status = 'ended'; r.endedAt = Date.now(); saveRoom(r); broadcast(r.id);
+        stopPipeline(r); r.status = 'ended'; r.endedAt = Date.now(); saveRoom(r);
+        broadcastMeeting(r, { type: 'meeting-ended' }); broadcastRoster(r);
         return json(res, 200, publicRoom(r));
       }
       if (sub === '/markers' && req.method === 'POST') {
@@ -327,7 +487,7 @@ const server = http.createServer(async (req, res) => {
     if (m) return serveFile(res, path.join(roomDir(m[1]), 'hls', path.basename(m[2])));
     if (p === '/' || p === '/studio' || /^\/r\/[A-Z0-9]+$/.test(p) || /^\/host\/[A-Z0-9]+$/.test(p))
       return serveFile(res, path.join(PUBLIC, 'index.html'));
-    if (/^\/(app\.js|style\.css)$/.test(p)) return serveFile(res, path.join(PUBLIC, p.slice(1)));
+    if (/^\/(app\.js|meeting\.js|style\.css|meeting\.css)$/.test(p)) return serveFile(res, path.join(PUBLIC, p.slice(1)));
     res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('not found');
   } catch (e) { console.error(e); json(res, 500, { error: e.message || 'server error' }); }
 });

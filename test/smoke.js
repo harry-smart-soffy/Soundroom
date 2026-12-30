@@ -37,6 +37,58 @@ function wsSend(port, p, chunks) {
   });
 }
 
+function wsFrame(opcode, payload) {
+  const mask = crypto.randomBytes(4);
+  const masked = Buffer.from(payload.map((b, i) => b ^ mask[i % 4]));
+  let head;
+  if (payload.length < 126) head = Buffer.from([0x80 | opcode, 0x80 | payload.length]);
+  else if (payload.length < 65536) { head = Buffer.alloc(4); head[0] = 0x80 | opcode; head[1] = 0x80 | 126; head.writeUInt16BE(payload.length, 2); }
+  else { head = Buffer.alloc(10); head[0] = 0x80 | opcode; head[1] = 0x80 | 127; head.writeBigUInt64BE(BigInt(payload.length), 2); }
+  return Buffer.concat([head, mask, masked]);
+}
+function wsClient(port, p) {
+  return new Promise((resolve, reject) => {
+    const key = crypto.randomBytes(16).toString('base64');
+    const sock = net.connect(port, '127.0.0.1', () => {
+      sock.write(`GET ${p} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key}\r\nSec-WebSocket-Version: 13\r\n\r\n`);
+    });
+    const client = { sock, messages: [], waiters: [],
+      send(obj) { sock.write(wsFrame(0x1, Buffer.from(JSON.stringify(obj)))); },
+      waitFor(pred, ms = 4000) {
+        const found = client.messages.find(pred);
+        if (found) return Promise.resolve(found);
+        return new Promise((res, rej) => {
+          const w = { pred, res }; client.waiters.push(w);
+          setTimeout(() => rej(new Error('ws waitFor timeout; got ' + JSON.stringify(client.messages.map(m => m.type)))), ms);
+        });
+      },
+      close() { try { sock.write(wsFrame(0x8, Buffer.alloc(0))); } catch {} sock.end(); } };
+    let buf = Buffer.alloc(0), handshook = false;
+    sock.on('data', d => {
+      buf = Buffer.concat([buf, d]);
+      if (!handshook) {
+        const idx = buf.indexOf('\r\n\r\n');
+        if (idx === -1) return;
+        if (!String(buf.subarray(0, idx)).includes('101')) return reject(new Error('WS handshake failed: ' + String(buf).slice(0, 160)));
+        handshook = true; buf = buf.subarray(idx + 4); resolve(client);
+      }
+      while (buf.length >= 2) {
+        const opcode = buf[0] & 0x0f; let len = buf[1] & 0x7f; let off = 2;
+        if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+        else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+        if (buf.length < off + len) return;
+        const payload = buf.subarray(off, off + len); buf = buf.subarray(off + len);
+        if (opcode === 0x1) {
+          let m; try { m = JSON.parse(payload.toString()); } catch { continue; }
+          client.messages.push(m);
+          client.waiters = client.waiters.filter(w => { if (w.pred(m)) { w.res(m); return false; } return true; });
+        }
+      }
+    });
+    sock.on('error', reject);
+  });
+}
+
 (async () => {
   const srv = spawn('node', ['server.js'], { cwd: path.join(__dirname, '..'),
     env: { ...process.env, PORT, DATA_DIR: dataDir }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -99,6 +151,50 @@ function wsSend(port, p, chunks) {
     const pack = await fetch(BASE + '/api/export?' + packQ, { method: 'POST', body: wavBuf });
     const packBuf = Buffer.from(await pack.arrayBuffer());
     ok('export pack zip', pack.ok && packBuf.subarray(0, 2).toString() === 'PK' && packBuf.includes('markers.txt'), packBuf.length + ' bytes');
+
+    // ---- meeting signaling: roster, signal relay, chat, host controls, lock/admit ----
+    const mroom = await (await fetch(BASE + '/api/rooms', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Branch Meeting', host: 'Pastor Test', church: 'HQ', mode: 'meeting' }) })).json();
+    ok('meeting room mode', mroom.mode === 'meeting' && mroom.locked === false);
+    const hostWs = await wsClient(PORT, `/ws/room/${mroom.id}?role=host&token=${mroom.token}&peerId=hostpeer&name=Pastor%20Test&branch=HQ&mic=1&camera=1`);
+    const hostWelcome = await hostWs.waitFor(m => m.type === 'welcome');
+    ok('host admitted to meeting', hostWelcome.admitted === true && hostWelcome.role === 'host');
+    const guestWs = await wsClient(PORT, `/ws/room/${mroom.id}?role=participant&peerId=guestpeer&name=Branch%20A&branch=Ikeja&mic=1&camera=1`);
+    const guestWelcome = await guestWs.waitFor(m => m.type === 'welcome');
+    ok('participant admitted (unlocked)', guestWelcome.admitted === true);
+    const roster = await hostWs.waitFor(m => m.type === 'roster' && m.peers.length === 2);
+    ok('roster shows host + branch with labels', roster.peers.some(p => p.branch === 'Ikeja' && p.camera));
+    guestWs.send({ type: 'signal', to: 'hostpeer', data: { description: { type: 'offer', sdp: 'fake-sdp' } } });
+    const relayed = await hostWs.waitFor(m => m.type === 'signal');
+    ok('WebRTC signal relayed peer-to-peer', relayed.from === 'guestpeer' && relayed.data.description.sdp === 'fake-sdp');
+    guestWs.send({ type: 'chat', text: 'Amen from Ikeja' });
+    const chat = await hostWs.waitFor(m => m.type === 'chat');
+    ok('chat broadcast with branch', chat.text === 'Amen from Ikeja' && chat.branch === 'Ikeja');
+    guestWs.send({ type: 'host-control', action: 'mute', target: 'hostpeer' });
+    const denied = await guestWs.waitFor(m => m.type === 'error');
+    ok('participant cannot use host controls', /Host controls/.test(denied.message));
+    hostWs.send({ type: 'host-control', action: 'mute', target: 'guestpeer' });
+    const muteCtl = await guestWs.waitFor(m => m.type === 'control' && m.action === 'mute');
+    ok('host mute reaches participant', !!muteCtl);
+    hostWs.send({ type: 'host-control', action: 'set-mode', mode: 'broadcast' });
+    const modeMsg = await guestWs.waitFor(m => m.type === 'mode');
+    ok('broadcast mode broadcast to participants', modeMsg.mode === 'broadcast');
+    hostWs.send({ type: 'host-control', action: 'set-mode', mode: 'meeting' });
+    hostWs.send({ type: 'host-control', action: 'set-locked', locked: true });
+    await hostWs.waitFor(m => m.type === 'roster' && m.room.locked === true);
+    const lateWs = await wsClient(PORT, `/ws/room/${mroom.id}?role=participant&peerId=latepeer&name=Late%20Branch`);
+    const lateWelcome = await lateWs.waitFor(m => m.type === 'welcome');
+    ok('locked room puts newcomer in waiting room', lateWelcome.admitted === false);
+    lateWs.send({ type: 'chat', text: 'can anyone hear me' });
+    const waitingMsg = await lateWs.waitFor(m => m.type === 'waiting');
+    ok('waiting participant cannot chat/signal yet', !!waitingMsg);
+    hostWs.send({ type: 'host-control', action: 'admit', target: 'latepeer' });
+    const admittedMsg = await lateWs.waitFor(m => m.type === 'admitted');
+    ok('host admits from waiting room', !!admittedMsg);
+    const pubMeeting = await (await fetch(BASE + '/api/rooms/' + mroom.id)).json();
+    ok('public room counts participants, hides secrets', pubMeeting.participants === 3 && !pubMeeting.token && !pubMeeting.hostCode);
+    hostWs.close(); guestWs.close(); lateWs.close();
+    await sleep(300);
   } catch (e) { console.error('ERROR', e); failures++; }
   finally { srv.kill(); fs.rmSync(dataDir, { recursive: true, force: true }); }
   console.log(failures ? `\n${failures} FAILURE(S)` : '\nALL TESTS PASSED');

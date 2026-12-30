@@ -7,8 +7,20 @@ clean up, and export/share the sermon. Working name; easy to rename.
 Separate product — it does not touch VOXA.
 
 ## How it works
-- Host creates a room (title, host/pastor, church) → gets a **listener join link** (safe to share)
-  and a **private host link + 6-digit host code** (never in the share text).
+- Host creates a room (title, host/pastor, church, meeting/broadcast mode, optional lock) → gets a
+  **join link** (safe to share) and a **private host link + 6-digit host code** (never in the share text).
+- **Video meeting (Zoom/Meet-style):** everyone who joins can enter name + church/branch in a
+  pre-join lobby (camera/mic test, device pickers, level meter), then turn camera/mic on or off.
+  WebRTC mesh with gallery + spotlight/active-speaker layouts, pin by tapping a tile, fullscreen
+  (TV-friendly), picture-in-picture, speaking indicator, name/branch labels, connection-quality
+  badges, screen share, raise hand, chat, 🙏 reactions, and automatic reconnect.
+- **Host controls:** mute / ask-to-unmute / camera-off / remove / spotlight a branch, lock the room
+  with a waiting room (admit/decline), and switch **Meeting mode** (everyone can speak) ⇄
+  **Broadcast mode** (host only, others watch/listen). Host can also record the meeting video
+  (composite of what they see/hear) on their own device as WebM, alongside the server MP3.
+- Mesh limits: best for about **2–8 cameras** (each device sends video to every other device).
+  Public STUN only, no paid TURN — on strict NAT/firewall networks a peer may fail to connect;
+  they can still use listen-only HLS. Audio-only participants work fine.
 - Host: mic test with live level meter, 5-second test playback, gain 0–200%, mute, optional camera
   preview, audio-only mode, recording on/off toggle.
 - Live transport: host `MediaRecorder` → WebSocket → server `ffmpeg` → **HLS** for listeners
@@ -32,7 +44,7 @@ to listeners (camera is host-preview only in MVP), permanent cloud storage, host
 Requires Node ≥18 and `ffmpeg` on PATH.
 ```bash
 npm start          # http://localhost:3000
-npm test           # smoke test: room, synthetic live stream -> HLS + recording, all exports
+npm test           # smoke test: room, HLS + recording, exports, meeting signaling/host controls
 ```
 Note: browsers only allow microphone on `localhost` or HTTPS.
 

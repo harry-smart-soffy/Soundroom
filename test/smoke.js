@@ -102,7 +102,31 @@ function wsClient(port, p) {
     const meetingJs = await (await fetch(BASE + '/meeting.js')).text();
     ok('diagnostics + test sound UI served', meetingJs.includes('Audio diagnostics')
       && meetingJs.includes('audio track received') && meetingJs.includes('Test sound playing'));
+    const mixerJs = await (await fetch(BASE + '/mixer.js')).text();
+    ok('mixer engine served with church presets', mixerJs.includes('Worship / Choir')
+      && mixerJs.includes('Branch Meeting') && mixerJs.includes('channelGain'));
+    const meetingFull = meetingJs;
+    ok('mixer panel UI served (strips, speaker, USB mixer)',
+      meetingFull.includes('Audio mixer') && meetingFull.includes('USB mixer')
+      && meetingFull.includes('Test speaker') && meetingFull.includes('Noise gate')
+      && meetingFull.includes('setSinkId'));
+    const Mixer = require('../public/mixer.js');
+    const preaching = Mixer.applyPreset(Mixer.defaults(), 'preaching');
+    ok('preset preaching values', preaching.preset === 'preaching' && preaching.mid === 3 && preaching.gate === 8);
+    const worship = Mixer.applyPreset(preaching, 'worship');
+    ok('preset worship: no gate/echo processing for choir', worship.gate === 0
+      && worship.echoCancellation === false && worship.bass === 3);
+    const st = Mixer.sanitize({ master: 999, gain: -5, channels: {
+      a: { volume: 50 }, b: { volume: 100, solo: true }, c: { volume: 100, muted: true } } });
+    ok('mixer state clamped', st.master === 150 && st.gain === 0);
+    ok('channel gain: solo isolates, mute silences',
+      Mixer.channelGain(st, 'a') === 0 && Mixer.channelGain(st, 'c') === 0
+      && Math.abs(Mixer.channelGain(st, 'b') - 1.5) < 0.001);
+    ok('unknown preset keeps state', Mixer.applyPreset(st, 'nope').master === 150);
     const appJs = await (await fetch(BASE + '/app.js')).text();
+    ok('host chain applies mixer (EQ/comp/limiter to HLS+recording)',
+      appJs.includes('sr-mixer-change') && appJs.includes('createBiquadFilter')
+      && appJs.includes('limiter'));
     ok('header uses displayStatus (no stale Waiting)', appJs.includes('displayStatus') && appJs.includes('In meeting — live now'));
 
     const room = await (await fetch(BASE + '/api/rooms', { method: 'POST', headers: { 'Content-Type': 'application/json' },

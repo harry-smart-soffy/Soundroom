@@ -508,7 +508,7 @@ const server = http.createServer(async (req, res) => {
     if (m) return serveFile(res, path.join(roomDir(m[1]), 'hls', path.basename(m[2])));
     if (p === '/' || p === '/studio' || /^\/r\/[A-Z0-9]+$/.test(p) || /^\/host\/[A-Z0-9]+$/.test(p))
       return serveFile(res, path.join(PUBLIC, 'index.html'));
-    if (/^\/(app\.js|meeting\.js|style\.css|meeting\.css)$/.test(p)) return serveFile(res, path.join(PUBLIC, p.slice(1)));
+    if (/^\/(app\.js|meeting\.js|mixer\.js|style\.css|meeting\.css)$/.test(p)) return serveFile(res, path.join(PUBLIC, p.slice(1)));
     res.writeHead(404, { 'Content-Type': 'text/plain' }); res.end('not found');
   } catch (e) { console.error(e); json(res, 500, { error: e.message || 'server error' }); }
 });

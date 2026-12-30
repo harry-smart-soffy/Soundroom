@@ -209,7 +209,8 @@ async function host(id) {
         <button class="secondary" id="openStudio">Open recording in Studio 🎚️</button>
         <p class="small" id="recMsg"></p><div id="studioBox"></div>
       </div>`;
-    let stream = null, ctx = null, gainNode = null, dest = null, analyser = null;
+    let stream = null, ctx = null, gainNode = null, dest = null, analyser = null, chain = null;
+    let mixer = window.SoundRoomMixer ? SoundRoomMixer.load(id) : null;
     let muted = false, ws = null, recorder = null, liveStarted = null, elapsedTimer = null;
     let curRoom = room, meetingHandle = null;
     const $ = x => document.getElementById(x);
@@ -239,34 +240,102 @@ async function host(id) {
     const es = new EventSource('/api/rooms/' + id + '/events');
     es.onmessage = ev => renderRoom(JSON.parse(ev.data));
 
-    async function ensureMic(withCam) {
-      if (stream && dest && (!withCam || stream.getVideoTracks().length))
+    /* Host channel strip: raw mic / USB mixer -> noise gate -> 3-band EQ ->
+       compressor -> gain -> limiter -> dest. dest feeds the meeting, the
+       listen-only HLS stream, the 5s test, and the server recording, so
+       mixer settings shape everything the branches hear. Node/dest identity
+       is stable across device changes. */
+    function applyHostMixer() {
+      if (!chain || !mixer) return;
+      const t = ctx.currentTime;
+      chain.bass.gain.setTargetAtTime(mixer.bass, t, 0.03);
+      chain.mid.gain.setTargetAtTime(mixer.mid, t, 0.03);
+      chain.treble.gain.setTargetAtTime(mixer.treble, t, 0.03);
+      chain.comp.threshold.setTargetAtTime(mixer.compressor ? mixer.compThreshold : 0, t, 0.03);
+      chain.comp.ratio.setTargetAtTime(mixer.compressor ? 4 : 1, t, 0.03);
+      gainNode.gain.setTargetAtTime(muted ? 0 : mixer.gain / 100, t, 0.03);
+      if (!mixer.gate) chain.gate.gain.setTargetAtTime(1, t, 0.03);
+      const g = $('gain');
+      if (g && document.activeElement !== g) { g.value = mixer.gain; $('gainVal').textContent = mixer.gain + '%'; }
+    }
+    window.addEventListener('sr-mixer-change', async e => {
+      if (!e.detail || e.detail.roomId !== id) return;
+      const prev = mixer; mixer = e.detail.mixer;
+      applyHostMixer();
+      const deviceChanged = prev && (prev.inputId !== mixer.inputId
+        || prev.echoCancellation !== mixer.echoCancellation
+        || prev.noiseSuppression !== mixer.noiseSuppression
+        || prev.autoGainControl !== mixer.autoGainControl);
+      if (deviceChanged && stream) {
+        try { await ensureMic(stream.getVideoTracks().length > 0, true);
+          $('micMsg').textContent = '✅ Input reconnected with new mixer settings.'; }
+        catch (err) { $('micMsg').textContent = '⚠️ Input reconnect failed: ' + err.message; }
+      }
+    });
+    async function ensureMic(withCam, force) {
+      if (stream && dest && !force && (!withCam || stream.getVideoTracks().length))
         return new MediaStream([...dest.stream.getAudioTracks(), ...stream.getVideoTracks()]);
-      const s = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true }, video: !!withCam });
+      const mx = mixer || {};
+      const s = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: mx.echoCancellation !== false,
+          noiseSuppression: mx.noiseSuppression !== false, autoGainControl: !!mx.autoGainControl,
+          channelCount: { ideal: 2 },
+          ...(mx.inputId ? { deviceId: { exact: mx.inputId } } : {}) },
+        video: !!withCam });
       if (stream) stream.getTracks().forEach(t => t.stop());
       stream = s;
       ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
-      const src = ctx.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
-      gainNode = ctx.createGain(); gainNode.gain.value = $('gain').value / 100;
-      analyser = ctx.createAnalyser(); analyser.fftSize = 512;
-      dest = ctx.createMediaStreamDestination();
-      src.connect(gainNode); gainNode.connect(analyser); gainNode.connect(dest);
-      const data = new Uint8Array(analyser.frequencyBinCount);
-      (function meter() { if (!analyser) return; analyser.getByteTimeDomainData(data);
-        let peak = 0; for (const v of data) peak = Math.max(peak, Math.abs(v - 128) / 128);
-        $('level').style.width = Math.min(100, peak * 140) + '%'; requestAnimationFrame(meter); })();
+      if (!chain) {
+        const gate = ctx.createGain();
+        const bass = ctx.createBiquadFilter(); bass.type = 'lowshelf'; bass.frequency.value = 200;
+        const mid = ctx.createBiquadFilter(); mid.type = 'peaking'; mid.frequency.value = 1000; mid.Q.value = 0.8;
+        const treble = ctx.createBiquadFilter(); treble.type = 'highshelf'; treble.frequency.value = 4000;
+        const comp = ctx.createDynamicsCompressor();
+        gainNode = ctx.createGain();
+        const limiter = ctx.createDynamicsCompressor();
+        limiter.threshold.value = -3; limiter.ratio.value = 20; limiter.attack.value = 0.002;
+        analyser = ctx.createAnalyser(); analyser.fftSize = 512;
+        dest = ctx.createMediaStreamDestination();
+        gate.connect(bass); bass.connect(mid); mid.connect(treble); treble.connect(comp);
+        comp.connect(gainNode); gainNode.connect(limiter); limiter.connect(dest);
+        gainNode.connect(analyser);
+        chain = { gate, bass, mid, treble, comp, limiter, src: null, rawAn: null };
+        const data = new Uint8Array(analyser.frequencyBinCount);
+        (function meter() { if (!analyser) return; analyser.getByteTimeDomainData(data);
+          let peak = 0; for (const v of data) peak = Math.max(peak, Math.abs(v - 128) / 128);
+          const bar = $('level');
+          if (bar) { bar.style.width = Math.min(100, peak * 140) + '%';
+            bar.style.background = peak > 0.95 ? '#e5484d' : peak > 0.8 ? '#ffd166' : ''; }
+          if (chain.rawAn && mixer && mixer.gate > 0) {
+            chain.rawAn.getByteTimeDomainData(data);
+            let rp = 0; for (const v of data) rp = Math.max(rp, Math.abs(v - 128) / 128);
+            const open = rp * 100 >= mixer.gate;
+            chain.gate.gain.setTargetAtTime(open ? 1 : 0, ctx.currentTime, open ? 0.01 : 0.12);
+          }
+          requestAnimationFrame(meter); })();
+      }
+      if (chain.src) { try { chain.src.disconnect(); } catch {} }
+      chain.src = ctx.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
+      chain.rawAn = ctx.createAnalyser(); chain.rawAn.fftSize = 512;
+      chain.src.connect(chain.rawAn);
+      chain.src.connect(chain.gate);
+      applyHostMixer();
       if (stream.getVideoTracks().length && !$('audioOnly').checked) {
         $('cam').srcObject = stream; $('cam').style.display = 'block';
       }
       $('test5').disabled = false; $('mute').disabled = false; $('goLive').disabled = false;
-      $('micMsg').textContent = '✅ Microphone on. Speak to test the level.';
+      $('micMsg').textContent = '✅ Microphone on. Speak to test the level. Open 🎚️ Mixer in the meeting for EQ, presets, speaker and USB-mixer input.';
       return new MediaStream([...dest.stream.getAudioTracks(), ...stream.getVideoTracks()]);
     }
     $('micBtn').onclick = async () => { try { await ensureMic(false); } catch (e) { $('micMsg').textContent = '⚠️ Mic blocked: ' + e.message + ' — allow microphone permission in the browser.'; } };
     $('camBtn').onclick = async () => { try { await ensureMic(true); $('audioOnly').checked = false; $('cam').style.display = 'block'; } catch (e) { $('micMsg').textContent = '⚠️ Camera/mic blocked: ' + e.message; } };
     $('audioOnly').onchange = e => { $('cam').style.display = e.target.checked ? 'none' : (stream && stream.getVideoTracks().length ? 'block' : 'none'); };
-    $('gain').oninput = e => { $('gainVal').textContent = e.target.value + '%'; if (gainNode) gainNode.gain.value = muted ? 0 : e.target.value / 100; };
-    $('mute').onclick = () => { muted = !muted; if (gainNode) gainNode.gain.value = muted ? 0 : $('gain').value / 100;
+    if (mixer) { $('gain').value = mixer.gain; $('gainVal').textContent = mixer.gain + '%'; }
+    $('gain').oninput = e => { $('gainVal').textContent = e.target.value + '%';
+      if (mixer) { mixer.gain = Number(e.target.value); mixer.preset = 'custom';
+        mixer = SoundRoomMixer.save(id, mixer); }
+      applyHostMixer(); };
+    $('mute').onclick = () => { muted = !muted; applyHostMixer();
       $('mute').textContent = muted ? 'Unmute' : 'Mute'; };
     $('test5').onclick = () => {
       const chunks = []; const mr = new MediaRecorder(dest.stream);

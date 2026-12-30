@@ -23,6 +23,15 @@ Separate product — it does not touch VOXA.
   they can still use listen-only HLS. Audio-only participants work fine.
 - Host: mic test with live level meter, 5-second test playback, gain 0–200%, mute, optional camera
   preview, audio-only mode, recording on/off toggle.
+- **🎚️ Audio mixer (media engine):** channel-strip board in the meeting (host + participants) —
+  master volume, per-branch volume/mute/solo with level meters, speaker/output selection
+  (`setSinkId` where the browser supports it), input selection for microphone or **USB
+  mixer/interface**, speaker test tone, feedback guidance. Local strip: gain, 3-band EQ
+  (bass/mid/treble), compressor + threshold, noise gate, echo-cancellation/noise-suppression/
+  auto-gain toggles, limiter + clipping indicator. Church presets: Preaching, Worship/Choir,
+  Prayer, Podcast/Audio-only, Branch Meeting. Settings persist per room/device. Host strip shapes
+  the meeting, listen-only HLS, and server recording; a physical mixer's own faders still act
+  before its USB feed.
 - Live transport: host `MediaRecorder` → WebSocket → server `ffmpeg` → **HLS** for listeners
   (reliable, works on phones; a few seconds behind real time). Listener waiting room, live status,
   listener count.

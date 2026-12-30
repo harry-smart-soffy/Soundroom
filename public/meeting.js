@@ -18,6 +18,8 @@
       activeSpeaker: null, levels: new Map(), analysers: new Map(),
       audioCtx: null, composite: null, chatOpen: false, peopleOpen: false,
       name: opts.defaultName || '', branch: opts.defaultBranch || '',
+      mixer: window.SoundRoomMixer ? SoundRoomMixer.load(opts.roomId) : null,
+      mixerOpen: false, rawStream: null, chain: null, remoteAudio: new Map(),
     };
     sessionStorage.setItem('sr-peer-' + opts.roomId, S.selfId);
 
@@ -69,6 +71,7 @@
               <button class="b-hand secondary" type="button">✋ Hand</button>
               <button class="b-react secondary" type="button">🙏 Amen</button>
               <button class="b-tone secondary" type="button">🔔 Test sound</button>
+              <button class="b-mixer secondary" type="button">🎚️ Mixer</button>
               <button class="b-people secondary" type="button">👥 People</button>
               <button class="b-chat secondary" type="button">💬 Chat</button>
               <button class="b-layout secondary" type="button">⭐ Spotlight</button>
@@ -86,6 +89,7 @@
             </div>
           </aside>
         </div>
+        <div class="mixer-panel" style="display:none"></div>
         <p class="small">Best for small groups of branches (about 2–8 cameras). On strict networks a
         connection may fail without a TURN relay — if someone cannot connect, they can still use
         “Listen only” below. Use headphones to avoid echo.</p>
@@ -98,7 +102,7 @@
       if (ms) setTimeout(() => { if (b.innerHTML === html) b.style.display = 'none'; }, ms);
     };
     const publishAllowed = () => role === 'host' || (S.room.mode || 'meeting') === 'meeting';
-    const hasMic = () => !!(S.localStream && S.localStream.getAudioTracks().some(t => t.readyState === 'live'));
+    const hasMic = () => !!(((S.rawStream || S.localStream) || {}).getAudioTracks && (S.rawStream || S.localStream).getAudioTracks().some(t => t.readyState === 'live'));
     const hasCam = () => !!(S.localStream && S.localStream.getVideoTracks().some(t => t.readyState === 'live'));
     const effMic = () => S.wantMic && hasMic() && publishAllowed();
     const effCam = () => S.wantCam && hasCam() && publishAllowed();
@@ -111,8 +115,11 @@
           msg('No microphone/camera available (' + e.message + '). You can still join to watch/listen; allow permission, then tap “No mic — tap to retry”.'); }
         return S.localStream;
       }
-      const micId = $('.dev-mic').value, camId = $('.dev-cam').value;
-      const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true,
+      const micId = (S.mixer && S.mixer.inputId) || $('.dev-mic').value, camId = $('.dev-cam').value;
+      const mx = S.mixer || {};
+      const audio = { echoCancellation: mx.echoCancellation !== false,
+        noiseSuppression: mx.noiseSuppression !== false, autoGainControl: !!mx.autoGainControl,
+        channelCount: { ideal: 2 },
         ...(micId ? { deviceId: { exact: micId } } : {}) };
       const video = { width: { ideal: 1280 }, height: { ideal: 720 },
         ...(camId ? { deviceId: { exact: camId } } : {}) };
@@ -124,7 +131,63 @@
           catch (e3) { S.localStream = new MediaStream(); msg('No camera/mic permission — you can still join to watch and listen. Allow permission in the browser address bar to speak.'); }
         }
       }
+      buildChain();
       return S.localStream;
+    }
+    /* Local channel strip: raw mic -> noise gate -> 3-band EQ -> compressor
+       -> gain -> limiter -> published track. The destination track identity
+       stays stable across device/preset changes, so peers never renegotiate.
+       Hosts skip this: app.js runs the same chain for meeting+HLS+recording
+       and listens for 'sr-mixer-change'. */
+    function buildChain() {
+      if (opts.acquireMedia || !S.localStream) return;
+      const rawAudio = S.localStream.getAudioTracks();
+      if (!rawAudio.length) { S.rawStream = S.localStream; return; }
+      S.rawStream = S.localStream;
+      try {
+        S.audioCtx = S.audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        const ctx = S.audioCtx;
+        if (!S.chain) {
+          const gate = ctx.createGain();
+          const bass = ctx.createBiquadFilter(); bass.type = 'lowshelf'; bass.frequency.value = 200;
+          const mid = ctx.createBiquadFilter(); mid.type = 'peaking'; mid.frequency.value = 1000; mid.Q.value = 0.8;
+          const treble = ctx.createBiquadFilter(); treble.type = 'highshelf'; treble.frequency.value = 4000;
+          const comp = ctx.createDynamicsCompressor();
+          const gain = ctx.createGain();
+          const limiter = ctx.createDynamicsCompressor();
+          limiter.threshold.value = -3; limiter.ratio.value = 20; limiter.attack.value = 0.002;
+          const dest = ctx.createMediaStreamDestination();
+          gate.connect(bass); bass.connect(mid); mid.connect(treble); treble.connect(comp);
+          comp.connect(gain); gain.connect(limiter); limiter.connect(dest);
+          S.chain = { gate, bass, mid, treble, comp, gain, limiter, dest, src: null, rawAn: null };
+        }
+        if (S.chain.src) { try { S.chain.src.disconnect(); } catch {} }
+        S.chain.src = ctx.createMediaStreamSource(new MediaStream(rawAudio));
+        S.chain.rawAn = ctx.createAnalyser(); S.chain.rawAn.fftSize = 512;
+        S.chain.src.connect(S.chain.rawAn);
+        S.chain.src.connect(S.chain.gate);
+        S.localStream = new MediaStream([...S.chain.dest.stream.getAudioTracks(),
+          ...S.rawStream.getVideoTracks()]);
+        applyMixerToChain();
+      } catch (e) { console.warn('mixer chain', e); }
+    }
+    function applyMixerToChain() {
+      if (!S.chain || !S.mixer) return;
+      const m = S.mixer, c = S.chain, t = S.audioCtx.currentTime;
+      c.bass.gain.setTargetAtTime(m.bass, t, 0.03);
+      c.mid.gain.setTargetAtTime(m.mid, t, 0.03);
+      c.treble.gain.setTargetAtTime(m.treble, t, 0.03);
+      c.comp.threshold.setTargetAtTime(m.compressor ? m.compThreshold : 0, t, 0.03);
+      c.comp.ratio.setTargetAtTime(m.compressor ? 4 : 1, t, 0.03);
+      c.gain.gain.setTargetAtTime(m.gain / 100, t, 0.03);
+      if (!m.gate) c.gate.gain.setTargetAtTime(1, t, 0.03);
+    }
+    function saveMixer() {
+      if (!S.mixer) return;
+      S.mixer = SoundRoomMixer.save(opts.roomId, S.mixer);
+      applyMixerToChain(); applyRemoteGains();
+      window.dispatchEvent(new CustomEvent('sr-mixer-change',
+        { detail: { roomId: opts.roomId, role, mixer: S.mixer } }));
     }
     function applyTracks() {
       if (!S.localStream) return;
@@ -152,7 +215,9 @@
         sb.textContent = S.screenStream ? '🖥 Stop share' : '🖥 Share'; }
     }
     async function listDevices() {
-      if (opts.acquireMedia) { $('.dev-row').style.display = 'none'; return; }
+      $('.dev-row').style.display = opts.acquireMedia ? 'none' : '';
+      try { S.devices = await navigator.mediaDevices.enumerateDevices(); renderMixerDevices(); } catch {}
+      if (opts.acquireMedia) return;
       try {
         const devs = await navigator.mediaDevices.enumerateDevices();
         const fill = (sel, kind, label) => {
@@ -162,6 +227,7 @@
           s.value = cur;
         };
         fill('.dev-mic', 'audioinput', 'microphone'); fill('.dev-cam', 'videoinput', 'camera');
+        S.devices = devs; renderMixerDevices();
       } catch {}
     }
     function levelMeter() {
@@ -235,7 +301,7 @@
         const before = new Set(S.peers.keys());
         S.peers = new Map(m.peers.map(p => [p.id, p]));
         for (const id of before) if (!S.peers.has(id)) dropPc(id);
-        renderHeader(); renderTiles(); renderPeople();
+        renderHeader(); renderTiles(); renderPeople(); renderMixer();
         if (S.admitted) ensurePcs();
         applyTracksSoft();
       } else if (m.type === 'signal') {
@@ -318,7 +384,7 @@
         });
         entry.remoteAudio = entry.stream.getAudioTracks().some(t => t.readyState === 'live');
         entry.remoteVideo = entry.stream.getVideoTracks().some(t => t.readyState === 'live');
-        attachRemote(peerId); watchLevel(peerId, entry.stream); renderDiag();
+        attachRemote(peerId); watchLevel(peerId, entry.stream); routeRemoteAudio(peerId, entry.stream); renderDiag();
       };
       pc.onicecandidate = ev => {
         if (ev.candidate) send({ type: 'signal', to: peerId, data: { candidate: ev.candidate } });
@@ -368,6 +434,8 @@
       const entry = S.pcs.get(peerId);
       if (entry) { try { entry.pc.close(); } catch {} S.pcs.delete(peerId); }
       S.analysers.delete(peerId); S.levels.delete(peerId);
+      const ra = S.remoteAudio.get(peerId);
+      if (ra) { try { ra.src.disconnect(); ra.gain.disconnect(); } catch {} S.remoteAudio.delete(peerId); }
     }
     function closeAllPcs() { [...S.pcs.keys()].forEach(dropPc); }
     function replaceTracks() {
@@ -458,9 +526,215 @@
         }
         if (peak > bestLevel) { bestLevel = peak; best = id; }
       }
+      // mixer meters + clipping + noise gate
+      if (S.mixerOpen) {
+        el.querySelectorAll('.mx-meter-fill').forEach(bar => {
+          const lvl = S.levels.get(bar.dataset.meter === 'self' ? S.selfId : bar.dataset.meter) || 0;
+          bar.style.width = Math.min(100, lvl * 160) + '%';
+          bar.classList.toggle('hot', lvl > 0.85);
+        });
+        const clip = $('.mx-clip');
+        if (clip) clip.classList.toggle('clipping', (S.levels.get(S.selfId) || 0) > 0.95);
+      }
+      if (S.chain && S.chain.rawAn && S.mixer && S.mixer.gate > 0) {
+        S.chain.rawAn.getByteTimeDomainData(data);
+        let peak = 0; for (const v of data) peak = Math.max(peak, Math.abs(v - 128) / 128);
+        const open = peak * 100 >= S.mixer.gate;
+        S.chain.gate.gain.setTargetAtTime(open ? 1 : 0, S.audioCtx.currentTime, open ? 0.01 : 0.12);
+      }
       renderDiag();
       if (best && best !== S.activeSpeaker) { S.activeSpeaker = best; if (S.layout === 'spotlight') renderTiles(); }
     }, 250);
+
+
+    /* ---------- audio mixer / media engine ---------- */
+    const chanKey = p => ((p.name || 'Guest') + '|' + (p.branch || '')).toLowerCase();
+    function renderMixerDevices() {
+      const devs = S.devices || [];
+      const fill = (sel, kind, label, cur) => {
+        const elx = $(sel); if (!elx) return;
+        elx.innerHTML = `<option value="">Default ${label}</option>` + devs.filter(d => d.kind === kind)
+          .map((d, i) => `<option value="${esc(d.deviceId)}">${esc(d.label || label + ' ' + (i + 1))}</option>`).join('');
+        elx.value = cur || '';
+      };
+      if (S.mixer) {
+        fill('.mx-input', 'audioinput', 'microphone / USB mixer', S.mixer.inputId);
+        fill('.mx-output', 'audiooutput', 'speaker', S.mixer.outputId);
+      }
+    }
+    async function applyOutputDevice() {
+      const id = S.mixer && S.mixer.outputId;
+      let ok = false;
+      try {
+        if (S.audioCtx && S.audioCtx.setSinkId) { await S.audioCtx.setSinkId(id || ''); ok = true; }
+      } catch {}
+      for (const tile of S.tiles.values()) {
+        const v = tile.querySelector('video');
+        if (v && v.setSinkId) { try { await v.setSinkId(id || ''); ok = true; } catch {} }
+      }
+      const note = $('.mx-sink-note');
+      if (note) note.textContent = id
+        ? (ok ? '🔊 Speaker output selected.' : '⚠️ This browser cannot choose a speaker output (setSinkId unsupported) — sound uses the system default speaker.')
+        : '🔊 Using the default speaker. Pick a speaker above if your browser supports output selection.';
+    }
+    function applyRemoteGains() {
+      if (!S.mixer) return;
+      for (const [peerId, ra] of S.remoteAudio) {
+        const peer = S.peers.get(peerId);
+        const key = peer ? chanKey(peer) : peerId;
+        ra.gain.gain.setTargetAtTime(SoundRoomMixer.channelGain(S.mixer, key),
+          S.audioCtx ? S.audioCtx.currentTime : 0, 0.03);
+      }
+    }
+    function routeRemoteAudio(peerId, stream) {
+      // Per-participant volume/mute/solo + master, via WebAudio. The tile
+      // <video> is muted so audio plays once, through the mixer.
+      try {
+        S.audioCtx = S.audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        if (S.audioCtx.state === 'suspended') S.audioCtx.resume().catch(() => {});
+        const prev = S.remoteAudio.get(peerId);
+        if (prev && prev.streamId === stream.id) { applyRemoteGains(); return; }
+        if (prev) { try { prev.src.disconnect(); prev.gain.disconnect(); } catch {} }
+        if (!stream.getAudioTracks().length) return;
+        const src = S.audioCtx.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
+        const gain = S.audioCtx.createGain();
+        src.connect(gain); gain.connect(S.audioCtx.destination);
+        S.remoteAudio.set(peerId, { src, gain, streamId: stream.id });
+        applyRemoteGains(); applyOutputDevice();
+      } catch (e) { console.warn('remote mixer routing', e); }
+    }
+    function sliderRow(label, cls, min, max, val, unit) {
+      return `<label class="mx-row"><span>${label}</span>
+        <input type="range" class="${cls}" min="${min}" max="${max}" value="${val}">
+        <b class="${cls}-val">${val}${unit}</b></label>`;
+    }
+    function renderMixer() {
+      const panel = $('.mixer-panel'); if (!panel || !S.mixer) return;
+      panel.style.display = S.mixerOpen ? 'block' : 'none';
+      if (!S.mixerOpen) return;
+      const m = S.mixer;
+      const remotes = [...S.peers.values()].filter(p => p.admitted && p.id !== S.selfId);
+      panel.innerHTML = `
+      <div class="mixer">
+        <h3>🎚️ Audio mixer <span class="small">(media engine — speaker &amp; mixer control)</span></h3>
+        <div class="row">
+          <div><label>Church preset</label><select class="mx-preset">
+            ${Object.entries(SoundRoomMixer.PRESETS).map(([k, v]) =>
+              `<option value="${k}" ${m.preset === k ? 'selected' : ''}>${v.label}</option>`).join('')}
+            <option value="custom" ${m.preset === 'custom' ? 'selected' : ''}>🎛️ Custom</option></select></div>
+          <div>${sliderRow('🔊 Master volume', 'mx-master', 0, 150, m.master, '%')}</div>
+        </div>
+        <div class="row">
+          <div><label>🎙️ Input — microphone / USB mixer or interface</label>
+            <select class="mx-input"><option value="">Default microphone / USB mixer</option></select></div>
+          <div><label>🔊 Output — speaker / monitor</label>
+            <select class="mx-output"><option value="">Default speaker</option></select></div>
+        </div>
+        <p class="small mx-sink-note"></p>
+        <button class="secondary mx-test-speaker" type="button">🔔 Test speaker</button>
+        <p class="small">🎛️ <b>Physical mixer?</b> Plug the USB mixer/interface into this device, allow
+        microphone permission, then choose it as the Input above (it may show its brand name).
+        Its own channel faders/EQ still work before the USB feed; this board then shapes the sound
+        sent to branches, listen-only people, and the recording. ⚠️ Feedback: if the speaker is near
+        the microphone, lower Master or use headphones / point speakers away from mics.</p>
+        <div class="mx-strips">
+          <div class="mx-strip mx-local">
+            <h4>${role === 'host' ? '👑 Host channel' : '🎤 Your channel'} <span class="mx-clip" title="Clipping">●</span></h4>
+            <div class="mx-meter"><div class="mx-meter-fill" data-meter="self"></div></div>
+            ${sliderRow('Gain', 'mx-gain', 0, 200, m.gain, '%')}
+            ${sliderRow('Bass', 'mx-bass', -15, 15, m.bass, ' dB')}
+            ${sliderRow('Mid', 'mx-mid', -15, 15, m.mid, ' dB')}
+            ${sliderRow('Treble', 'mx-treble', -15, 15, m.treble, ' dB')}
+            ${sliderRow('Noise gate', 'mx-gate', 0, 60, m.gate, '')}
+            <label class="check"><input type="checkbox" class="mx-comp" ${m.compressor ? 'checked' : ''}> Compressor (evens loud/soft)</label>
+            ${sliderRow('Comp. threshold', 'mx-compth', -48, 0, m.compThreshold, ' dB')}
+            <label class="check"><input type="checkbox" class="mx-ec" ${m.echoCancellation ? 'checked' : ''}> Echo cancellation</label>
+            <label class="check"><input type="checkbox" class="mx-ns" ${m.noiseSuppression ? 'checked' : ''}> Noise suppression</label>
+            <label class="check"><input type="checkbox" class="mx-agc" ${m.autoGainControl ? 'checked' : ''}> Auto gain (browser)</label>
+            <p class="small">Red ● = clipping: lower Gain or the physical mixer fader. Limiter protects the stream.</p>
+          </div>
+          ${remotes.map(p => {
+            const key = chanKey(p); const ch = m.channels[key] || { volume: 100, muted: false, solo: false };
+            return `<div class="mx-strip" data-key="${esc(key)}">
+              <h4>${esc(p.name)}${p.branch ? ' • ' + esc(p.branch) : ''}${p.role === 'host' ? ' 👑' : ''}</h4>
+              <div class="mx-meter"><div class="mx-meter-fill" data-meter="${esc(p.id)}"></div></div>
+              <label class="mx-row"><span>Volume</span>
+                <input type="range" class="mx-chan-vol" min="0" max="150" value="${ch.volume}">
+                <b class="mx-chan-vol-val">${ch.volume}%</b></label>
+              <div class="mx-btns">
+                <button class="secondary mx-chan-mute ${ch.muted ? 'on' : ''}" type="button">${ch.muted ? '🔇 Muted' : 'Mute'}</button>
+                <button class="secondary mx-chan-solo ${ch.solo ? 'on' : ''}" type="button">${ch.solo ? '⭐ Solo on' : 'Solo'}</button>
+              </div></div>`;
+          }).join('') || '<p class="small">Branch channels appear here when people join — each gets volume, mute, solo and a level meter.</p>'}
+        </div>
+      </div>`;
+      renderMixerDevices(); applyOutputDevice();
+      const bind = (cls, fn) => { const e = $('.' + cls); if (e) e.oninput = ev => fn(ev.target); };
+      const num = (cls, field, unit) => bind(cls, t => {
+        S.mixer[field] = Number(t.value); S.mixer.preset = 'custom';
+        const v = $('.' + cls + '-val'); if (v) v.textContent = t.value + unit;
+        const ps = $('.mx-preset'); if (ps) ps.value = 'custom';
+        saveMixer();
+      });
+      num('mx-master', 'master', '%'); num('mx-gain', 'gain', '%');
+      num('mx-bass', 'bass', ' dB'); num('mx-mid', 'mid', ' dB'); num('mx-treble', 'treble', ' dB');
+      num('mx-gate', 'gate', ''); num('mx-compth', 'compThreshold', ' dB');
+      $('.mx-preset').onchange = e => {
+        if (e.target.value !== 'custom') {
+          S.mixer = SoundRoomMixer.applyPreset(S.mixer, e.target.value);
+          saveMixer(); renderMixer(); reacquireForProcessing();
+          banner('🎚️ Preset applied: ' + SoundRoomMixer.PRESETS[e.target.value].label, 4000);
+        }
+      };
+      const check = (cls, field, reacq) => { const e = $('.' + cls);
+        if (e) e.onchange = ev => { S.mixer[field] = ev.target.checked; S.mixer.preset = 'custom';
+          saveMixer(); if (reacq) reacquireForProcessing(); }; };
+      check('mx-comp', 'compressor', false);
+      check('mx-ec', 'echoCancellation', true);
+      check('mx-ns', 'noiseSuppression', true);
+      check('mx-agc', 'autoGainControl', true);
+      $('.mx-input').onchange = async e => {
+        S.mixer.inputId = e.target.value; saveMixer();
+        const dev = $('.dev-mic'); if (dev) dev.value = e.target.value;
+        banner('🎙️ Input selected. Reconnecting microphone / USB mixer…', 4000);
+        await reacquireForProcessing(true);
+      };
+      $('.mx-output').onchange = e => { S.mixer.outputId = e.target.value; saveMixer(); applyOutputDevice(); };
+      $('.mx-test-speaker').onclick = async () => {
+        try {
+          S.audioCtx = S.audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+          await S.audioCtx.resume(); await applyOutputDevice();
+          const osc = S.audioCtx.createOscillator(), g = S.audioCtx.createGain();
+          osc.frequency.value = 660;
+          g.gain.setValueAtTime(0.0001, S.audioCtx.currentTime);
+          g.gain.exponentialRampToValueAtTime(0.25 * (S.mixer.master / 100), S.audioCtx.currentTime + 0.05);
+          g.gain.exponentialRampToValueAtTime(0.0001, S.audioCtx.currentTime + 1);
+          osc.connect(g); g.connect(S.audioCtx.destination);
+          osc.start(); osc.stop(S.audioCtx.currentTime + 1.05);
+          banner('🔔 Speaker test playing — you should hear a beep from the selected speaker.', 4000);
+        } catch (err) { banner('⚠️ Speaker test failed: ' + err.message, 5000); }
+      };
+      panel.querySelectorAll('.mx-strip[data-key]').forEach(strip => {
+        const key = strip.dataset.key;
+        const ch = () => (S.mixer.channels[key] = S.mixer.channels[key] || { volume: 100, muted: false, solo: false });
+        const vol = strip.querySelector('.mx-chan-vol');
+        vol.oninput = () => { ch().volume = Number(vol.value);
+          strip.querySelector('.mx-chan-vol-val').textContent = vol.value + '%'; saveMixer(); };
+        strip.querySelector('.mx-chan-mute').onclick = () => { ch().muted = !ch().muted; saveMixer(); renderMixer(); };
+        strip.querySelector('.mx-chan-solo').onclick = () => { ch().solo = !ch().solo; saveMixer(); renderMixer(); };
+      });
+    }
+    async function reacquireForProcessing(force) {
+      // Echo/noise/auto-gain and input device live in getUserMedia constraints,
+      // so changing them re-acquires the mic. Processed-track identity is kept.
+      if (!S.mediaTried && !force) return;
+      if (opts.acquireMedia) return; // host: app.js listens for sr-mixer-change
+      const oldRaw = S.rawStream;
+      await acquire(); S.mediaTried = true;
+      if (oldRaw && oldRaw !== S.rawStream) oldRaw.getTracks().forEach(t => t.stop());
+      replaceTracks(); applyTracks(); levelMeter();
+      if (S.localStream) watchLevel(S.selfId, S.localStream);
+    }
 
     /* ---------- tiles / stage ---------- */
     function initials(name) {
@@ -500,7 +774,7 @@
       const entry = S.pcs.get(peerId); const tile = S.tiles.get(peerId);
       if (entry && tile) {
         const v = tile.querySelector('video');
-        v.muted = false; v.volume = 1;
+        v.muted = true; v.volume = 1; // audio plays through the mixer gain node
         if (v.srcObject !== entry.stream) v.srcObject = entry.stream;
         const diag = tile.querySelector('.diag');
         if (diag) diag.textContent = entry.remoteAudio ? '🔊 audio track received' : '🔇 no audio track yet';
@@ -509,7 +783,7 @@
           banner('🔇 Sound is blocked by the browser. <button class="secondary enable-sound" type="button">Tap to enable sound</button>');
           const b = $('.enable-sound');
           if (b) b.onclick = () => {
-            for (const t of S.tiles.values()) { const rv = t.querySelector('video'); rv.muted = false; rv.volume = 1; rv.play().catch(() => {}); }
+            for (const t of S.tiles.values()) { const rv = t.querySelector('video'); rv.play().catch(() => {}); }
             if (S.audioCtx) S.audioCtx.resume().catch(() => {});
             banner('🔊 Sound enabled.', 3000);
           };
@@ -660,6 +934,12 @@
         }, 1600);
       } catch (e) { banner('⚠️ Test sound failed: ' + e.message, 5000); }
     };
+    $('.b-mixer').onclick = async () => {
+      S.mixerOpen = !S.mixerOpen;
+      $('.b-mixer').classList.toggle('on', S.mixerOpen);
+      renderMixer();
+      if (S.mixerOpen) { await listDevices(); renderMixer(); }
+    };
     $('.b-people').onclick = () => {
       S.peopleOpen = !S.peopleOpen; S.chatOpen = false;
       $('.sidebar').style.display = S.peopleOpen ? 'block' : 'none';
@@ -794,7 +1074,7 @@
       $('.lobby').style.display = 'none';
       $('.meeting').style.display = 'block';
       if (S.localStream) watchLevel(S.selfId, S.localStream);
-      connect(); renderHeader(); renderTiles(); syncButtons();
+      connect(); renderHeader(); renderTiles(); syncButtons(); renderMixer(); listDevices();
       if (!publishAllowed()) banner('📺 Broadcast mode: watch and listen. Raise your hand or chat to respond.', 6000);
     }
     $('.join-btn').onclick = joinMeeting;

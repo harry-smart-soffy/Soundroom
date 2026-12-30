@@ -35,7 +35,8 @@ function peerList(id) {
 }
 function publicRoom(r) {
   const list = peerList(r.id);
-  return { id: r.id, title: r.title, host: r.host, church: r.church, status: r.status,
+  return { id: r.id, title: r.title, service: r.title, host: r.host, minister: r.host,
+    church: r.church, date: r.date || '', topic: r.topic || '', status: r.status,
     mode: r.mode || 'meeting', locked: !!r.locked,
     recording: r.recording, createdAt: r.createdAt, startedAt: r.startedAt, endedAt: r.endedAt,
     listeners: (sseClients.get(r.id) || new Set()).size,
@@ -57,7 +58,7 @@ function loadRooms() {
     try { const r = JSON.parse(fs.readFileSync(path.join(base, id, 'room.json'), 'utf8'));
       if (r.status === 'live') r.status = 'ended';
       r.mode = r.mode === 'broadcast' ? 'broadcast' : 'meeting';
-      r.locked = !!r.locked;
+      r.locked = !!r.locked; r.date = r.date || ''; r.topic = r.topic || '';
       rooms.set(r.id, r); } catch {}
   }
 }
@@ -101,7 +102,10 @@ function startPipeline(r) {
     '-hls_segment_filename', path.join(hlsDir, 'seg%05d.ts'), path.join(hlsDir, 'live.m3u8')];
   if (r.recording) {
     args.push('-map', '0:a', '-c:a', 'libmp3lame', '-b:a', '128k', '-ac', '2', '-ar', '48000',
-      '-metadata', `title=${r.title}`, '-metadata', `artist=${r.host || r.church || 'SoundRoom'}`, recFile);
+      '-metadata', `title=${r.title}`, '-metadata', `artist=${r.host || r.church || 'SoundRoom'}`,
+      '-metadata', `album=${r.church || 'SoundRoom'}`,
+      ...(r.date ? ['-metadata', `date=${r.date}`] : []),
+      ...(r.topic ? ['-metadata', `comment=Topic: ${r.topic}`] : []), recFile);
     r.recordingFile = recFile;
   }
   const ff = spawn('ffmpeg', args, { stdio: ['pipe', 'ignore', 'pipe'] });
@@ -371,6 +375,9 @@ function runExport(inputBuf, opts) {
     if (title) args.push('-metadata', `title=${title}`);
     if (artist) args.push('-metadata', `artist=${artist}`);
     if (opts.album) args.push('-metadata', `album=${clean(opts.album, 100)}`);
+    if (opts.date) args.push('-metadata', `date=${clean(opts.date, 20)}`);
+    if (opts.topic) args.push('-metadata', `comment=Topic: ${clean(opts.topic, 160)}`);
+    else if (opts.comment) args.push('-metadata', `comment=${clean(opts.comment, 160)}`);
     args.push(outFile);
     const ff = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
     let err = ''; ff.stderr.on('data', d => err += d);
@@ -403,7 +410,8 @@ const server = http.createServer(async (req, res) => {
       const b = await readJson(req);
       const title = clean(b.title) || 'Church Live Meeting';
       const token = crypto.randomBytes(24).toString('hex');
-      const r = { id: randId(), title, host: clean(b.host, 80), church: clean(b.church, 80),
+      const r = { id: randId(), title, host: clean(b.minister || b.host, 80), church: clean(b.church, 80),
+        date: /^\d{4}-\d{2}-\d{2}$/.test(b.date || '') ? b.date : '', topic: clean(b.topic, 160),
         mode: b.mode === 'broadcast' ? 'broadcast' : 'meeting', locked: !!b.locked,
         recording: b.recording !== false, status: 'waiting', createdAt: Date.now(), startedAt: null, endedAt: null,
         tokenHash: sha(token), hostCode: String(crypto.randomInt(100000, 1000000)), markers: [], take: 0, recordingFile: null };
@@ -430,7 +438,11 @@ const server = http.createServer(async (req, res) => {
       if (!isHost(r, hostToken(req, url, body))) return json(res, 403, { error: 'Host access required.' });
       if (sub === '/settings' && req.method === 'POST') {
         if (typeof body.recording === 'boolean' && r.status !== 'live') r.recording = body.recording;
-        if (body.title) r.title = clean(body.title);
+        if (body.title || body.service) r.title = clean(body.service || body.title);
+        if (body.church !== undefined) r.church = clean(body.church, 80);
+        if (body.minister !== undefined || body.host !== undefined) r.host = clean(body.minister ?? body.host, 80);
+        if (body.topic !== undefined) r.topic = clean(body.topic, 160);
+        if (body.date !== undefined) r.date = /^\d{4}-\d{2}-\d{2}$/.test(body.date || '') ? body.date : '';
         if (body.mode === 'meeting' || body.mode === 'broadcast') r.mode = body.mode;
         if (typeof body.locked === 'boolean') r.locked = body.locked;
         saveRoom(r); broadcastRoster(r); return json(res, 200, publicRoom(r));

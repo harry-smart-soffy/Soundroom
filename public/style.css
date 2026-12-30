@@ -24,3 +24,15 @@ code{background:#0f141f;padding:2px 7px;border-radius:6px;word-break:break-all}
 input[type=range]{padding:0}input[type=checkbox]{width:auto;transform:scale(1.25);margin-right:8px}
 .check{display:flex;align-items:center;gap:4px;margin:12px 0}
 audio{width:100%;margin:10px 0}
+/* Programme ticker (lower-third marquee) */
+.ticker{overflow:hidden;background:linear-gradient(90deg,#191204,#3a2f10,#191204);border:1px solid #ffd166;border-radius:10px;margin:10px 0;padding:10px 0;white-space:nowrap}
+.ticker-track{display:inline-flex;gap:64px;padding-left:100%;animation:ticker-scroll 28s linear infinite;will-change:transform}
+.ticker-track span{font-size:18px;font-weight:700;color:#ffe9b0}
+.ticker:hover .ticker-track{animation-play-state:paused}
+@keyframes ticker-scroll{from{transform:translateX(0)}to{transform:translateX(-100%)}}
+@media(min-width:1400px){.ticker-track span{font-size:24px}}
+@media(prefers-reduced-motion:reduce){
+  .ticker{white-space:normal}
+  .ticker-track{animation:none;padding-left:14px;flex-wrap:wrap}
+  .ticker-track span[aria-hidden="true"]{display:none}
+}

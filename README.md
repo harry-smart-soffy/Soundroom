@@ -7,7 +7,7 @@ clean up, and export/share the sermon. Working name; easy to rename.
 Separate product — it does not touch VOXA.
 
 ## How it works
-- Host creates a room (title, host/pastor, church, meeting/broadcast mode, optional lock) → gets a
+- Host creates a room (church/branch, service/programme name, date, minister's name, optional topic, meeting/broadcast mode, optional lock). Programme info is editable live during the service — topic updates appear instantly in participants' scrolling ticker without rejoining, and carry into recording/Studio/share metadata → gets a
   **join link** (safe to share) and a **private host link + 6-digit host code** (never in the share text).
 - **Video meeting (Zoom/Meet-style):** everyone who joins can enter name + church/branch in a
   pre-join lobby (camera/mic test, device pickers, level meter), then turn camera/mic on or off.

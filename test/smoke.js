@@ -154,8 +154,17 @@ function wsClient(port, p) {
 
     // ---- meeting signaling: roster, signal relay, chat, host controls, lock/admit ----
     const mroom = await (await fetch(BASE + '/api/rooms', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title: 'Branch Meeting', host: 'Pastor Test', church: 'HQ', mode: 'meeting' }) })).json();
+      body: JSON.stringify({ title: 'Sunday Service', minister: 'Minister Test', church: 'HQ Branch',
+        date: '2026-12-21', topic: '', mode: 'meeting' }) })).json();
     ok('meeting room mode', mroom.mode === 'meeting' && mroom.locked === false);
+    ok('programme fields stored', mroom.church === 'HQ Branch' && mroom.minister === 'Minister Test'
+      && mroom.date === '2026-12-21' && mroom.service === 'Sunday Service');
+    const edited = await (await fetch(BASE + `/api/rooms/${mroom.id}/settings`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-host-token': mroom.token },
+      body: JSON.stringify({ topic: 'Walking in Faith' }) })).json();
+    ok('topic editable live by host', edited.topic === 'Walking in Faith');
+    const pubTopic = await (await fetch(BASE + '/api/rooms/' + mroom.id)).json();
+    ok('topic visible to participants without rejoin', pubTopic.topic === 'Walking in Faith');
     const hostWs = await wsClient(PORT, `/ws/room/${mroom.id}?role=host&token=${mroom.token}&peerId=hostpeer&name=Pastor%20Test&branch=HQ&mic=1&camera=1`);
     const hostWelcome = await hostWs.waitFor(m => m.type === 'welcome');
     ok('host admitted to meeting', hostWelcome.admitted === true && hostWelcome.role === 'host');

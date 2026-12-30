@@ -8,6 +8,21 @@ async function api(path, opts = {}) {
   if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
   return d;
 }
+function fmtDate(iso) {
+  if (!iso) return '';
+  const d = new Date(iso + 'T00:00:00');
+  return isNaN(d) ? iso : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+}
+function programmeLine(r) {
+  return [r.church, r.title, fmtDate(r.date), r.host ? 'Minister: ' + r.host : '',
+    r.topic ? 'Topic: ' + r.topic : ''].filter(Boolean).join('  ✦  ');
+}
+function tickerHtml(r) {
+  const line = programmeLine(r);
+  if (!line) return '';
+  return `<div class="ticker" aria-label="${esc(line)}"><div class="ticker-track">
+    <span>${esc(line)}</span><span aria-hidden="true">${esc(line)}</span></div></div>`;
+}
 function copyText(t, btn) { navigator.clipboard.writeText(t).then(() => { if (btn) { const o = btn.textContent; btn.textContent = 'Copied ✓'; setTimeout(() => btn.textContent = o, 1500); } }); }
 
 /* ================= HOME ================= */
@@ -16,9 +31,12 @@ function home() {
   <h1>Church live meeting, made simple.</h1>
   <p>Create a room, share one link, meet every branch on video, preach live, then polish &amp; share the recording — all in one place. No account, no Google sign-in.</p>
   <div class="card"><h2>🎙️ Host a meeting</h2>
-    <label>Meeting title</label><input id="title" placeholder="Sunday Morning Service" value="Sunday Service">
-    <div class="row"><div><label>Host / Pastor name</label><input id="host" placeholder="Pastor …"></div>
-    <div><label>Church name</label><input id="church" placeholder="Church name"></div></div>
+    <label>Church / branch name</label><input id="church" placeholder="e.g. The Whole Truth Tabernacle — Ikeja Branch">
+    <label>Service / programme name</label><input id="title" placeholder="e.g. Sunday Service" value="Sunday Service">
+    <div class="row"><div><label>Date</label><input id="date" type="date"></div>
+    <div><label>Minister's name</label><input id="host" placeholder="Minister's name"></div></div>
+    <label>Topic (optional — you can add/edit it live during the service)</label>
+    <input id="topic" placeholder="e.g. Walking in Faith (leave blank if not known yet)">
     <label>Meeting mode</label>
     <select id="mode"><option value="meeting">🎥 Meeting — everyone can turn on camera &amp; mic</option>
     <option value="broadcast">📺 Broadcast — host only, others watch/listen</option></select>
@@ -35,6 +53,7 @@ function home() {
     <p>Trim, mark scriptures, clean volume, fade, and export MP3 / WAV / M4A / small WhatsApp MP3 — from a meeting recording or any audio file.</p>
     <a href="/studio"><button class="secondary">Open studio</button></a>
   </div>`;
+  document.getElementById('date').value = new Date().toISOString().slice(0, 10);
   document.getElementById('join').onclick = () => {
     const c = document.getElementById('code').value.trim().toUpperCase();
     if (c) location.href = '/r/' + c;
@@ -43,8 +62,9 @@ function home() {
     const msg = document.getElementById('msg'); msg.textContent = 'Creating…';
     try {
       const r = await api('/api/rooms', { method: 'POST', body: JSON.stringify({
-        title: document.getElementById('title').value, host: document.getElementById('host').value,
-        church: document.getElementById('church').value, recording: document.getElementById('rec').checked,
+        title: document.getElementById('title').value, minister: document.getElementById('host').value,
+        church: document.getElementById('church').value, date: document.getElementById('date').value,
+        topic: document.getElementById('topic').value, recording: document.getElementById('rec').checked,
         mode: document.getElementById('mode').value, locked: document.getElementById('locked').checked }) });
       const join = location.origin + r.joinPath;
       const hostUrl = location.origin + r.hostPath + '#token=' + r.token;
@@ -62,7 +82,7 @@ function home() {
       document.getElementById('cpJoin').onclick = e => copyText(join, e.target);
       document.getElementById('cpHost').onclick = e => copyText(hostUrl, e.target);
       document.getElementById('cpShare').onclick = e => copyText(
-        `🙏 ${r.title}${r.church ? ' — ' + r.church : ''}\nJoin the live meeting here:\n${join}\nRoom code: ${r.id}`, e.target);
+        `🙏 ${programmeLine(r)}\nJoin the live meeting here:\n${join}\nRoom code: ${r.id}`, e.target);
     } catch (e) { msg.textContent = '⚠️ ' + e.message; }
   };
 }
@@ -70,7 +90,7 @@ function home() {
 /* ================= LISTENER ================= */
 async function listen(id) {
   app.innerHTML = `<div class="card"><h2 id="t">Loading room ${esc(id)}…</h2>
-    <p id="meta" class="small"></p><p><span class="badge" id="status">…</span>
+    <p id="meta" class="small"></p><div id="tickerBox"></div><p><span class="badge" id="status">…</span>
     <span class="badge" id="listeners"></span></p>
     <div id="meetingBox"></div>
     <details><summary><b>🔊 Listen only (low data, no camera)</b></summary>
@@ -92,7 +112,11 @@ async function listen(id) {
   function render(r) {
     room = r;
     document.getElementById('t').textContent = r.title;
-    document.getElementById('meta').textContent = [r.host, r.church, 'Room ' + r.id].filter(Boolean).join(' • ');
+    document.getElementById('meta').textContent = [r.church, fmtDate(r.date),
+      r.host ? 'Minister: ' + r.host : '', r.topic ? 'Topic: ' + r.topic : '', 'Room ' + r.id].filter(Boolean).join(' • ');
+    const tb = document.getElementById('tickerBox');
+    const html = tickerHtml(r);
+    if (tb.dataset.line !== programmeLine(r)) { tb.innerHTML = html; tb.dataset.line = programmeLine(r); }
     const st = document.getElementById('status');
     st.textContent = r.status === 'live' ? '🔴 LIVE' : r.status === 'ended' ? 'Meeting ended' : 'Waiting to start';
     st.className = 'badge' + (r.status === 'live' ? ' live' : '');
@@ -138,6 +162,16 @@ async function host(id) {
       <p>Listener link (safe to share): <code>${esc(join)}</code>
       <button class="secondary" id="cpJoin">Copy</button>
       <button class="secondary" id="cpShare">Copy WhatsApp share text</button></p>
+      <div id="hostTicker"></div>
+      <div class="card"><h2>📋 Programme information</h2>
+        <p class="small">Edit anytime — even while live. Topic updates appear immediately on everyone's screen and ticker.</p>
+        <label>Church / branch name</label><input id="pChurch" value="${esc(room.church || '')}">
+        <label>Service / programme name</label><input id="pService" value="${esc(room.title || '')}">
+        <div class="row"><div><label>Date</label><input id="pDate" type="date" value="${esc(room.date || '')}"></div>
+        <div><label>Minister's name</label><input id="pMinister" value="${esc(room.host || '')}"></div></div>
+        <label>Topic</label><input id="pTopic" placeholder="Add the topic when preaching starts…" value="${esc(room.topic || '')}">
+        <button id="pSave">Save programme info</button><p class="small" id="pMsg"></p>
+      </div>
       <div class="card"><div id="hostMeeting"></div>
       <p class="small">Join the video meeting here so branches can see and hear each other.
       “Go live” below also sends your voice to listen-only people and records it on the server.</p></div>
@@ -183,6 +217,11 @@ async function host(id) {
       st.textContent = r.status === 'live' ? '🔴 LIVE' : r.status === 'ended' ? 'Ended' : 'Waiting';
       st.className = 'badge' + (r.status === 'live' ? ' live' : '');
       $('listeners').textContent = '👥 ' + (r.participants || 0) + ' in meeting • ' + r.listeners + ' listening';
+      const ht = $('hostTicker');
+      if (ht && ht.dataset.line !== programmeLine(r)) { ht.innerHTML = tickerHtml(r); ht.dataset.line = programmeLine(r); }
+      const sync = (id2, v) => { const f = $(id2); if (f && document.activeElement !== f) f.value = v || ''; };
+      sync('pChurch', r.church); sync('pService', r.title); sync('pDate', r.date);
+      sync('pMinister', r.host); sync('pTopic', r.topic);
       $('markers').innerHTML = r.markers.map(mk =>
         `<div class="marker"><code>${fmt(mk.time)}</code><span>${esc(mk.label)}</span>
          <button class="secondary" data-del="${esc(mk.id)}">Delete</button></div>`).join('') || '<p class="small">No markers yet.</p>';
@@ -229,6 +268,14 @@ async function host(id) {
       mr.onstop = () => { const a = $('testAudio'); a.src = URL.createObjectURL(new Blob(chunks, { type: mr.mimeType })); a.style.display = 'block'; a.play(); };
       mr.start(); $('test5').textContent = 'Recording test… speak now (5s)'; $('test5').disabled = true;
       setTimeout(() => { mr.stop(); $('test5').textContent = 'Record 5-second test'; $('test5').disabled = false; }, 5000);
+    };
+    $('pSave').onclick = async () => {
+      try {
+        renderRoom(await api(`/api/rooms/${id}/settings`, { method: 'POST', headers: { 'x-host-token': token },
+          body: JSON.stringify({ church: $('pChurch').value, service: $('pService').value,
+            date: $('pDate').value, minister: $('pMinister').value, topic: $('pTopic').value }) }));
+        $('pMsg').textContent = '✅ Saved — everyone sees the update now, no need to rejoin.';
+      } catch (err) { $('pMsg').textContent = '⚠️ ' + err.message; }
     };
     $('recToggle').onchange = async e => {
       try { renderRoom(await api(`/api/rooms/${id}/settings`, { method: 'POST', headers: { 'x-host-token': token }, body: JSON.stringify({ recording: e.target.checked }) })); }
@@ -286,7 +333,8 @@ async function host(id) {
       try { $('recMsg').textContent = 'Loading recording into studio…';
         const blob = await fetchRecording();
         studio($('studioBox'), { blob, name: curRoom.title + '.mp3', title: curRoom.title,
-          artist: curRoom.host || curRoom.church, markers: curRoom.markers });
+          artist: curRoom.host || curRoom.church, album: curRoom.church, date: curRoom.date,
+          topic: curRoom.topic, programme: programmeLine(curRoom), markers: curRoom.markers });
         $('recMsg').textContent = '';
       } catch (e) { $('recMsg').textContent = '⚠️ ' + e.message; }
     };
@@ -324,8 +372,11 @@ function studio(box, preset = {}) {
     <label class="check"><input type="checkbox" id="normalize"> Normalize loudness (even volume, good for preaching)</label>
     <label class="check"><input type="checkbox" id="silenceTrim"> Trim silence at start/end</label>
     <h3>🏷️ Title / metadata</h3>
-    <div class="row"><div><label>Title</label><input id="metaTitle" value="${esc(preset.title || '')}"></div>
-    <div><label>Artist / Pastor / Church</label><input id="metaArtist" value="${esc(preset.artist || '')}"></div></div>
+    <div class="row"><div><label>Service / programme (title)</label><input id="metaTitle" value="${esc(preset.title || '')}"></div>
+    <div><label>Minister</label><input id="metaArtist" value="${esc(preset.artist || '')}"></div></div>
+    <div class="row"><div><label>Church / branch (album)</label><input id="metaAlbum" value="${esc(preset.album || '')}"></div>
+    <div><label>Date</label><input id="metaDate" type="date" value="${esc(preset.date || '')}"></div></div>
+    <label>Topic</label><input id="metaTopic" value="${esc(preset.topic || '')}">
     <h3>⬇️ Export</h3>
     <button data-exp="mp3">Export MP3</button>
     <button data-exp="wav" class="secondary">Export WAV</button>
@@ -420,7 +471,9 @@ function studio(box, preset = {}) {
   if ($('stFile')) $('stFile').onchange = e => { if (e.target.files[0]) loadBlob(e.target.files[0], e.target.files[0].name); };
   $('shareText').onclick = e => {
     const mk = markers.slice().sort((a, b) => a.time - b.time).map(m => `${fmt(m.time)}  ${m.label}`).join('\n');
-    copyText(`🙏 ${$('metaTitle').value || 'Church recording'}${$('metaArtist').value ? ' — ' + $('metaArtist').value : ''}\n${mk ? '\nMarkers:\n' + mk : ''}`, e.target);
+    copyText(`🙏 ${[$('metaAlbum').value, $('metaTitle').value || 'Church recording', fmtDate($('metaDate').value),
+      $('metaArtist').value ? 'Minister: ' + $('metaArtist').value : '',
+      $('metaTopic').value ? 'Topic: ' + $('metaTopic').value : ''].filter(Boolean).join(' ✦ ')}\n${mk ? '\nMarkers:\n' + mk : ''}`, e.target);
   };
   async function doExport(kind, suffix = '') {
     if (!blob) { $('expMsg').textContent = '⚠️ Load an audio file / recording first.'; return; }
@@ -430,7 +483,8 @@ function studio(box, preset = {}) {
     const q = new URLSearchParams({ format, start: $('selStart').value || 0, end: $('selEnd').value || 0,
       gainDb: $('gainDb').value || 0, fadeIn: $('fadeIn').value || 0, fadeOut: $('fadeOut').value || 0,
       normalize: $('normalize').checked ? 1 : 0, silenceTrim: $('silenceTrim').checked ? 1 : 0,
-      title: $('metaTitle').value, artist: $('metaArtist').value, duration: duration || 0,
+      title: $('metaTitle').value, artist: $('metaArtist').value, album: $('metaAlbum').value,
+      date: $('metaDate').value, topic: $('metaTopic').value, duration: duration || 0,
       markers: JSON.stringify(markers), pack: kind === 'pack' ? 1 : 0 });
     $('expMsg').textContent = 'Processing on server… (long files can take a minute)';
     try {

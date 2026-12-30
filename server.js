@@ -35,8 +35,17 @@ function peerList(id) {
 }
 function publicRoom(r) {
   const list = peerList(r.id);
+  const admitted = list.filter(p => p.admitted);
+  const hostPresent = admitted.some(p => p.role === 'host');
+  const meetingActive = r.status !== 'ended' && admitted.length > 0;
+  // Broadcast (HLS) status is r.status; a meeting can be in session before/
+  // without the HLS pipeline, so expose an effective display status too.
+  const displayStatus = r.status === 'ended' ? 'ended'
+    : r.status === 'live' ? 'live'
+    : meetingActive ? 'meeting' : 'waiting';
   return { id: r.id, title: r.title, service: r.title, host: r.host, minister: r.host,
     church: r.church, date: r.date || '', topic: r.topic || '', status: r.status,
+    displayStatus, meetingActive, hostPresent, broadcastLive: r.status === 'live',
     mode: r.mode || 'meeting', locked: !!r.locked,
     recording: r.recording, createdAt: r.createdAt, startedAt: r.startedAt, endedAt: r.endedAt,
     listeners: (sseClients.get(r.id) || new Set()).size,

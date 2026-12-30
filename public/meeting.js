@@ -49,6 +49,7 @@
       <div class="meeting" style="display:none">
         <p><span class="badge m-status">Connecting…</span> <span class="badge m-count"></span>
         <span class="badge m-mode"></span></p>
+        <p class="small m-diag" aria-live="polite">🔎 Audio diagnostics: waiting to join…</p>
         <div class="banner m-banner" style="display:none"></div>
         ${role === 'host' ? `<div class="host-tools">
           <label style="margin:0">Mode</label>
@@ -281,8 +282,11 @@
       $('.m-count').textContent = `👥 ${admitted.length} in meeting` + (waiting.length ? ` • ⏳ ${waiting.length} waiting` : '');
       $('.m-mode').textContent = (S.room.mode === 'broadcast' ? '📺 Broadcast mode' : '🎥 Meeting mode')
         + (S.room.locked ? ' • 🔒 Locked' : '');
-      $('.m-status').textContent = S.admitted ? '🟢 In meeting' : '⏳ Waiting room';
-      $('.m-status').className = 'badge m-status' + (S.room.status === 'live' ? ' live' : '');
+      const ds = S.room.displayStatus || S.room.status;
+      $('.m-status').textContent = !S.admitted ? '⏳ Waiting room'
+        : ds === 'live' ? '🔴 LIVE • In meeting' : '🟢 In meeting • live now';
+      $('.m-status').className = 'badge m-status live';
+      renderDiag();
       if (role === 'host') {
         $('.h-mode').value = S.room.mode || 'meeting';
         $('.h-lock').textContent = S.room.locked ? '🔒 Room locked — tap to unlock' : '🔓 Lock room (waiting room)';
@@ -307,10 +311,14 @@
         if (vs) vs.replaceTrack(S.screenStream.getVideoTracks()[0]);
       }
       pc.ontrack = ev => {
-        ev.streams[0].getTracks().forEach(t => {
-          if (!entry.stream.getTracks().includes(t)) entry.stream.addTrack(t);
+        const incoming = ev.streams && ev.streams[0] ? ev.streams[0].getTracks() : [ev.track];
+        incoming.forEach(t => {
+          if (t && !entry.stream.getTracks().includes(t)) entry.stream.addTrack(t);
+          if (t) t.onunmute = () => { attachRemote(peerId); renderDiag(); };
         });
-        attachRemote(peerId); watchLevel(peerId, entry.stream);
+        entry.remoteAudio = entry.stream.getAudioTracks().some(t => t.readyState === 'live');
+        entry.remoteVideo = entry.stream.getVideoTracks().some(t => t.readyState === 'live');
+        attachRemote(peerId); watchLevel(peerId, entry.stream); renderDiag();
       };
       pc.onicecandidate = ev => {
         if (ev.candidate) send({ type: 'signal', to: peerId, data: { candidate: ev.candidate } });
@@ -330,6 +338,7 @@
           if (pc.connectionState === 'disconnected') { try { pc.restartIce(); } catch {} }
         }, 3000);
         if (pc.connectionState === 'failed') { try { pc.restartIce(); } catch {} }
+        renderDiag();
       };
       return entry;
     }
@@ -398,13 +407,33 @@
 
     /* ---------- speaking indicator ---------- */
     function watchLevel(id, stream) {
-      if (!stream.getAudioTracks().length || S.analysers.has(id)) return;
+      if (!stream || !stream.getAudioTracks().length) return;
+      const prev = S.analysers.get(id);
+      if (prev && prev.streamId === stream.id) return;
       try {
         S.audioCtx = S.audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        if (S.audioCtx.state === 'suspended') S.audioCtx.resume().catch(() => {});
+        if (prev && prev.src) { try { prev.src.disconnect(); } catch {} }
         const src = S.audioCtx.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
         const an = S.audioCtx.createAnalyser(); an.fftSize = 512; src.connect(an);
+        an.src = src; an.streamId = stream.id;
         S.analysers.set(id, an);
       } catch {}
+    }
+    function renderDiag() {
+      const box = $('.m-diag'); if (!box) return;
+      if (!S.joined) { box.textContent = '🔎 Audio diagnostics: waiting to join…'; return; }
+      const remotes = [...S.pcs.entries()];
+      if (!remotes.length) {
+        box.textContent = '🔎 Audio diagnostics: no other participant connected yet — when a branch/host joins, their audio-track status and level will show here and on their tile.';
+        return;
+      }
+      box.textContent = '🔎 Audio diagnostics: ' + remotes.map(([id, e]) => {
+        const peer = S.peers.get(id);
+        const name = peer ? peer.name : 'Participant';
+        const lvl = Math.round((S.levels.get(id) || 0) * 100);
+        return `${name}: ${e.pc.connectionState}, audio track ${e.remoteAudio ? 'received 🔊' : 'NOT received 🔇'}, level ${lvl}%`;
+      }).join(' • ');
     }
     setInterval(() => {
       if (!S.joined) return;
@@ -415,9 +444,21 @@
         let peak = 0; for (const v of data) peak = Math.max(peak, Math.abs(v - 128) / 128);
         S.levels.set(id, peak);
         const tile = S.tiles.get(id);
-        if (tile) tile.classList.toggle('speaking', peak > 0.12);
+        if (tile) {
+          tile.classList.toggle('speaking', peak > 0.12);
+          const bar = tile.querySelector('.level-fill');
+          if (bar) bar.style.width = Math.min(100, peak * 160) + '%';
+          const diag = tile.querySelector('.diag');
+          if (diag && id !== S.selfId) {
+            const e = S.pcs.get(id);
+            diag.textContent = e && e.remoteAudio
+              ? `🔊 audio received • level ${Math.round(peak * 100)}%`
+              : '🔇 no audio track yet';
+          }
+        }
         if (peak > bestLevel) { bestLevel = peak; best = id; }
       }
+      renderDiag();
       if (best && best !== S.activeSpeaker) { S.activeSpeaker = best; if (S.layout === 'spotlight') renderTiles(); }
     }, 250);
 
@@ -433,7 +474,10 @@
         tile.className = 'tile'; tile.dataset.peer = p.id;
         tile.innerHTML = `<video autoplay playsinline ${p.id === S.selfId ? 'muted' : ''}></video>
           <div class="avatar"><div class="ini"></div></div>
-          <span class="quality"></span><div class="icons"></div><div class="label"></div>`;
+          <span class="quality"></span><div class="icons"></div>
+          <div class="diag">${p.id === S.selfId ? '🎤 your audio' : '🔇 no audio track yet'}</div>
+          <div class="level-track"><div class="level-fill"></div></div>
+          <div class="label"></div>`;
         tile.onclick = () => { S.pinnedId = S.pinnedId === p.id ? null : p.id; S.layout = 'spotlight'; renderTiles(); };
         S.tiles.set(p.id, tile);
       }
@@ -456,8 +500,20 @@
       const entry = S.pcs.get(peerId); const tile = S.tiles.get(peerId);
       if (entry && tile) {
         const v = tile.querySelector('video');
+        v.muted = false; v.volume = 1;
         if (v.srcObject !== entry.stream) v.srcObject = entry.stream;
-        v.play().catch(() => {});
+        const diag = tile.querySelector('.diag');
+        if (diag) diag.textContent = entry.remoteAudio ? '🔊 audio track received' : '🔇 no audio track yet';
+        v.play().catch(() => {
+          // Autoplay-with-sound can be blocked until a tap; surface it honestly.
+          banner('🔇 Sound is blocked by the browser. <button class="secondary enable-sound" type="button">Tap to enable sound</button>');
+          const b = $('.enable-sound');
+          if (b) b.onclick = () => {
+            for (const t of S.tiles.values()) { const rv = t.querySelector('video'); rv.muted = false; rv.volume = 1; rv.play().catch(() => {}); }
+            if (S.audioCtx) S.audioCtx.resume().catch(() => {});
+            banner('🔊 Sound enabled.', 3000);
+          };
+        });
       }
     }
     function renderTiles() {
@@ -554,20 +610,54 @@
         S.audioCtx = S.audioCtx || new (window.AudioContext || window.webkitAudioContext)();
         await S.audioCtx.resume();
         const dest = S.audioCtx.createMediaStreamDestination();
-        if (hasMic()) S.audioCtx.createMediaStreamSource(new MediaStream(S.localStream.getAudioTracks())).connect(dest);
+        if (hasMic() && S.wantMic) S.audioCtx.createMediaStreamSource(new MediaStream(S.localStream.getAudioTracks())).connect(dest);
         const osc = S.audioCtx.createOscillator(), g = S.audioCtx.createGain();
+        const localG = S.audioCtx.createGain(); localG.gain.value = 0.12;
         osc.frequency.value = 880; g.gain.setValueAtTime(0.0001, S.audioCtx.currentTime);
-        g.gain.exponentialRampToValueAtTime(0.25, S.audioCtx.currentTime + 0.05);
-        g.gain.exponentialRampToValueAtTime(0.0001, S.audioCtx.currentTime + 1.1);
-        osc.connect(g); g.connect(dest); osc.start(); osc.stop(S.audioCtx.currentTime + 1.15);
+        g.gain.exponentialRampToValueAtTime(0.35, S.audioCtx.currentTime + 0.05);
+        g.gain.exponentialRampToValueAtTime(0.0001, S.audioCtx.currentTime + 1.4);
+        osc.connect(g); g.connect(dest); g.connect(localG); localG.connect(S.audioCtx.destination);
         const toneTrack = dest.stream.getAudioTracks()[0];
+        toneTrack.enabled = true;
+        // Publish to every peer: replace existing audio sender, else addTrack
+        // (addTrack triggers negotiationneeded -> offer to that peer).
+        let published = 0;
         for (const { pc } of S.pcs.values()) {
-          const sender = pc.getSenders().find(x => x.track && x.track.kind === 'audio');
+          const sender = pc.getSenders().find(x => x.track && x.track.kind === 'audio')
+            || pc.getSenders().find(x => x.track === null);
           if (sender) await sender.replaceTrack(toneTrack); else pc.addTrack(toneTrack, dest.stream);
+          published++;
         }
+        // Local confirmation: hear it, flash own tile, analyse the tone stream
+        // (watchLevel now replaces the mic analyser instead of ignoring tone).
         watchLevel(S.selfId, dest.stream);
-        banner('🔔 Test sound sent — others should hear a short beep and see your tile light up.', 5000);
-        setTimeout(() => replaceTracks(), 1300);
+        const selfTile = S.tiles.get(S.selfId);
+        if (selfTile) {
+          selfTile.classList.add('speaking');
+          const bar = selfTile.querySelector('.level-fill'); if (bar) bar.style.width = '80%';
+          const diag = selfTile.querySelector('.diag');
+          if (diag) diag.textContent = '🔔 test sound playing…';
+        }
+        osc.start(); osc.stop(S.audioCtx.currentTime + 1.45);
+        banner(published
+          ? `🔔 Test sound playing here and sent to ${published} participant${published === 1 ? '' : 's'} — they should hear a beep and see your tile light up.`
+          : '🔔 Test sound playing here — no other participant is connected yet, so nobody else can hear it. Join from a second device/branch and try again.', 6000);
+        setTimeout(() => {
+          if (selfTile) {
+            selfTile.classList.remove('speaking');
+            const diag = selfTile.querySelector('.diag'); if (diag) diag.textContent = '🎤 your audio';
+          }
+          // Restore mic track (or remove tone sender if no mic) on every peer.
+          for (const { pc } of S.pcs.values()) {
+            const sender = pc.getSenders().find(x => x.track === toneTrack);
+            if (!sender) continue;
+            const micTrack = hasMic() ? S.localStream.getAudioTracks()[0] : null;
+            if (micTrack) sender.replaceTrack(micTrack).catch(() => {});
+            else { try { pc.removeTrack(sender); } catch { sender.replaceTrack(null).catch(() => {}); } }
+          }
+          if (S.localStream) watchLevel(S.selfId, S.localStream);
+          try { toneTrack.stop(); } catch {}
+        }, 1600);
       } catch (e) { banner('⚠️ Test sound failed: ' + e.message, 5000); }
     };
     $('.b-people').onclick = () => {

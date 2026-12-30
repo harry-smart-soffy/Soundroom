@@ -99,6 +99,11 @@ function wsClient(port, p) {
     ok('healthz', health.ok === true);
     const home = await (await fetch(BASE + '/')).text();
     ok('homepage', home.includes('SoundRoom'));
+    const meetingJs = await (await fetch(BASE + '/meeting.js')).text();
+    ok('diagnostics + test sound UI served', meetingJs.includes('Audio diagnostics')
+      && meetingJs.includes('audio track received') && meetingJs.includes('Test sound playing'));
+    const appJs = await (await fetch(BASE + '/app.js')).text();
+    ok('header uses displayStatus (no stale Waiting)', appJs.includes('displayStatus') && appJs.includes('In meeting — live now'));
 
     const room = await (await fetch(BASE + '/api/rooms', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: 'Test Service', host: 'Pastor Test', church: 'Test Church', recording: true }) })).json();
@@ -204,6 +209,11 @@ function wsClient(port, p) {
     ok('host admits from waiting room', !!admittedMsg);
     const pubMeeting = await (await fetch(BASE + '/api/rooms/' + mroom.id)).json();
     ok('public room counts participants, hides secrets', pubMeeting.participants === 3 && !pubMeeting.token && !pubMeeting.hostCode);
+    ok('meeting-active status not stale Waiting', pubMeeting.displayStatus === 'meeting' && pubMeeting.meetingActive === true
+      && pubMeeting.hostPresent === true && pubMeeting.broadcastLive === false,
+      pubMeeting.displayStatus);
+    const rosterRoom = await hostWs.waitFor(m => m.type === 'roster' && m.room.displayStatus === 'meeting');
+    ok('roster room carries displayStatus for header', !!rosterRoom);
     hostWs.close(); guestWs.close(); lateWs.close();
     await sleep(300);
   } catch (e) { console.error('ERROR', e); failures++; }

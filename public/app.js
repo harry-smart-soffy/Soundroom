@@ -118,11 +118,16 @@ async function listen(id) {
     const html = tickerHtml(r);
     if (tb.dataset.line !== programmeLine(r)) { tb.innerHTML = html; tb.dataset.line = programmeLine(r); }
     const st = document.getElementById('status');
-    st.textContent = r.status === 'live' ? '🔴 LIVE' : r.status === 'ended' ? 'Meeting ended' : 'Waiting to start';
-    st.className = 'badge' + (r.status === 'live' ? ' live' : '');
+    const ds = r.displayStatus || r.status;
+    st.textContent = ds === 'live' ? '🔴 LIVE' : ds === 'meeting' ? '🟢 In meeting — live now'
+      : ds === 'ended' ? 'Meeting ended' : 'Waiting to start';
+    st.className = 'badge' + (ds === 'live' || ds === 'meeting' ? ' live' : '');
     document.getElementById('listeners').textContent = '👥 ' + (r.participants || 0) + ' in meeting • ' + r.listeners + ' listening';
-    document.getElementById('waiting').style.display = r.status === 'live' ? 'none' : 'block';
-    if (r.status === 'ended') document.getElementById('waiting').innerHTML = '<p>🙏 This meeting has ended. Thank you for joining.</p>';
+    const waitBox = document.getElementById('waiting');
+    waitBox.style.display = r.status === 'live' ? 'none' : 'block';
+    if (r.status === 'ended') waitBox.innerHTML = '<p>🙏 This meeting has ended. Thank you for joining.</p>';
+    else if (ds === 'meeting') waitBox.innerHTML = '<p>🟢 The meeting is in session above — join it to hear and speak. Listen-only sound starts when the host taps Go live.</p>';
+    else waitBox.innerHTML = '<p>⏳ Waiting — the host has not started yet. Stay on this page; it will update automatically.</p>';
     playBtn.disabled = r.status !== 'live';
   }
   try { const first = await api('/api/rooms/' + id); render(first);
@@ -214,8 +219,9 @@ async function host(id) {
     function renderRoom(r) {
       curRoom = r;
       const st = $('status');
-      st.textContent = r.status === 'live' ? '🔴 LIVE' : r.status === 'ended' ? 'Ended' : 'Waiting';
-      st.className = 'badge' + (r.status === 'live' ? ' live' : '');
+      const ds = r.displayStatus || r.status;
+      st.textContent = ds === 'live' ? '🔴 LIVE' : ds === 'meeting' ? '🟢 In meeting' : ds === 'ended' ? 'Ended' : 'Waiting';
+      st.className = 'badge' + (ds === 'live' || ds === 'meeting' ? ' live' : '');
       $('listeners').textContent = '👥 ' + (r.participants || 0) + ' in meeting • ' + r.listeners + ' listening';
       const ht = $('hostTicker');
       if (ht && ht.dataset.line !== programmeLine(r)) { ht.innerHTML = tickerHtml(r); ht.dataset.line = programmeLine(r); }

@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: soundroom
+    runtime: docker
+    plan: free
+    region: frankfurt
+    healthCheckPath: /healthz
+    envVars:
+      - key: ADMIN_EMAIL
+        value: admin@example.com

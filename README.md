@@ -1,0 +1,46 @@
+# SoundRoom 🎙️
+
+A mature church live meeting/broadcast + recording studio — built to beat Google Meet + Audacity
+for this one job: preach live to a shareable link, record on the server, then trim, mark scriptures,
+clean up, and export/share the sermon. Working name; easy to rename.
+
+Separate product — it does not touch VOXA.
+
+## How it works
+- Host creates a room (title, host/pastor, church) → gets a **listener join link** (safe to share)
+  and a **private host link + 6-digit host code** (never in the share text).
+- Host: mic test with live level meter, 5-second test playback, gain 0–200%, mute, optional camera
+  preview, audio-only mode, recording on/off toggle.
+- Live transport: host `MediaRecorder` → WebSocket → server `ffmpeg` → **HLS** for listeners
+  (reliable, works on phones; a few seconds behind real time). Listener waiting room, live status,
+  listener count.
+- Server recording (MP3) when enabled; download it from host controls after ending, or open it
+  straight in the Studio. **Free-tier disk is ephemeral** — download immediately after the meeting.
+- Studio (Audacity-style): waveform, play/pause/seek, drag selection trim, markers/chapters with
+  scripture labels, gain, loudness normalize, silence trim, fade in/out, export MP3/WAV/M4A with
+  title/artist metadata + chapters, small WhatsApp MP3 (64k mono), clip extraction (selection or
+  ±30s around a marker), copy share text, export pack (ZIP: MP3 + markers.txt + share.txt).
+  Markers can be added during the live meeting and carry into the studio.
+- No accounts / no Google auth in this MVP: room-code model. Future admin account concept:
+  `ADMIN_EMAIL` env (see `.env.example`).
+
+## Roadmap (not faked — needs extra services/keys)
+Automatic transcript, sermon highlights/scripture detection, multi-speaker rooms, camera broadcast
+to listeners (camera is host-preview only in MVP), permanent cloud storage, host accounts.
+
+## Run locally
+Requires Node ≥18 and `ffmpeg` on PATH.
+```bash
+npm start          # http://localhost:3000
+npm test           # smoke test: room, synthetic live stream -> HLS + recording, all exports
+```
+Note: browsers only allow microphone on `localhost` or HTTPS.
+
+## Deploy (Render free, Docker)
+`Dockerfile` + `render.yaml` included. Create a **free** Web Service from this repo
+(runtime: Docker, plan: Free, health check `/healthz`). No paid plan, no billing needed.
+Free tier sleeps when idle — first visit after sleep can take ~1 minute to wake.
+
+## Stack
+Zero-dependency Node HTTP/WebSocket server (`server.js`), vanilla JS frontend (`public/`),
+ffmpeg for HLS + recording + all studio exports. Rooms/recordings stored under `DATA_DIR`.

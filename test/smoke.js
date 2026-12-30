@@ -123,6 +123,39 @@ function wsClient(port, p) {
       Mixer.channelGain(st, 'a') === 0 && Mixer.channelGain(st, 'c') === 0
       && Math.abs(Mixer.channelGain(st, 'b') - 1.5) < 0.001);
     ok('unknown preset keeps state', Mixer.applyPreset(st, 'nope').master === 150);
+    // many simultaneous sound sources: mix-bus math + state
+    const srcs = Mixer.sanitizeSources([
+      { id: 'mic1', type: 'device', deviceId: 'dev-a', label: 'Mic 1', gain: 100 },
+      { id: 'usb', type: 'device', deviceId: 'dev-b', label: 'USB mixer', gain: 50, processing: 'mic' },
+      { id: 'music', type: 'file', label: 'Music 1', gain: 80, solo: true },
+      { id: 'bad', type: 'bogus', gain: 999 },
+    ]);
+    ok('sources sanitized + clamped', srcs.length === 4 && srcs[3].type === 'device'
+      && srcs[3].gain === 200 && srcs[1].processing === 'mic' && srcs[0].processing === 'mixer');
+    ok('source solo isolates other sources and primary',
+      Mixer.sourceGain(srcs, 'mic1') === 0 && Mixer.sourceGain(srcs, 'music') === 0.8
+      && Mixer.primaryGain(srcs, false, false) === 0
+      && Mixer.primaryGain(srcs, true, false) === 1);
+    const noSolo = srcs.map(x => ({ ...x, solo: false }));
+    ok('sources mix together when no solo',
+      Mixer.sourceGain(noSolo, 'mic1') === 1 && Mixer.sourceGain(noSolo, 'usb') === 0.5
+      && Mixer.primaryGain(noSolo, false, false) === 1
+      && Mixer.primaryGain(noSolo, false, true) === 0);
+    ok('muted source silent, others keep playing',
+      Mixer.sourceGain(noSolo.map(x => x.id === 'usb' ? { ...x, muted: true } : x), 'usb') === 0);
+    ok('duplicate device detection (incl. main input)',
+      Mixer.duplicateDevices(srcs, 'dev-a').join() === 'mic1'
+      && Mixer.duplicateDevices([...srcs, { id: 'dup', type: 'device', deviceId: 'dev-b' }], '').join() === 'dup');
+    ok('source labels auto-number', Mixer.nextSourceLabel(srcs, 'device') === 'Source 1'
+      && Mixer.nextSourceLabel([{ label: 'Music 1' }], 'file') === 'Music 2');
+    ok('programme master clamped + sources persist in state',
+      Mixer.sanitize({ programmeMaster: 999, sources: srcs }).programmeMaster === 150
+      && Mixer.sanitize({ sources: srcs }).sources.length === 4);
+    ok('multi-source UI served (add/test-all/music/tone)',
+      meetingFull.includes('Add sound source') && meetingFull.includes('Test all sources')
+      && meetingFull.includes('Music / backing-track') && meetingFull.includes('Test tone source')
+      && meetingFull.includes('Programme master') && mixerJs.includes('primaryIn')
+      && mixerJs.includes('createMediaElementSource'));
     const appJs = await (await fetch(BASE + '/app.js')).text();
     ok('host chain applies mixer (EQ/comp/limiter to HLS+recording)',
       appJs.includes('sr-mixer-change') && appJs.includes('createBiquadFilter')

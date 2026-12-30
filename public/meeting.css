@@ -79,3 +79,8 @@
 .srm .mx-btns button{flex:1;padding:10px}
 .srm .mx-btns button.on{background:#ffd166;color:#191204}
 @media(min-width:1400px){.srm .mx-strip h4{font-size:19px}.srm .mx-row{font-size:16px}}
+.srm .mx-sources-box{border-top:1px solid #2a3448;margin-top:14px;padding-top:6px}
+.srm .mx-source h4{display:flex;gap:8px;align-items:center}
+.srm .mx-source h4 input{flex:1;min-width:0;font-weight:700}
+.srm .mx-sources-box input[type=file]{margin:6px 0}
+.srm .mx-btns{flex-wrap:wrap}

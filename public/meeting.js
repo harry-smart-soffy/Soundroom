@@ -20,6 +20,7 @@
       name: opts.defaultName || '', branch: opts.defaultBranch || '',
       mixer: window.SoundRoomMixer ? SoundRoomMixer.load(opts.roomId) : null,
       mixerOpen: false, rawStream: null, chain: null, remoteAudio: new Map(),
+      rawHasMic: null, testAllToken: 0,
     };
     sessionStorage.setItem('sr-peer-' + opts.roomId, S.selfId);
 
@@ -46,6 +47,7 @@
         </div>
         <p class="small msg">Tap “Test camera &amp; mic”, allow permission, check yourself, then join.</p>
         <button class="secondary test-btn" type="button">Test camera &amp; mic</button>
+        <button class="secondary lobby-mixer" type="button">🎚️ Mixer &amp; sound sources</button>
         <button class="live join-btn" type="button">${role === 'host' ? 'Join meeting as host' : 'Join meeting'}</button>
       </div>
       <div class="meeting" style="display:none">
@@ -102,7 +104,9 @@
       if (ms) setTimeout(() => { if (b.innerHTML === html) b.style.display = 'none'; }, ms);
     };
     const publishAllowed = () => role === 'host' || (S.room.mode || 'meeting') === 'meeting';
-    const hasMic = () => !!(((S.rawStream || S.localStream) || {}).getAudioTracks && (S.rawStream || S.localStream).getAudioTracks().some(t => t.readyState === 'live'));
+    const engine = () => (window.SoundRoomMixer && SoundRoomMixer.engine) || null;
+    const hasMic = () => S.rawHasMic != null ? S.rawHasMic
+      : !!(((S.rawStream || S.localStream) || {}).getAudioTracks && (S.rawStream || S.localStream).getAudioTracks().some(t => t.readyState === 'live'));
     const hasCam = () => !!(S.localStream && S.localStream.getVideoTracks().some(t => t.readyState === 'live'));
     const effMic = () => S.wantMic && hasMic() && publishAllowed();
     const effCam = () => S.wantCam && hasCam() && publishAllowed();
@@ -110,7 +114,8 @@
     /* ---------- local media ---------- */
     async function acquire() {
       if (opts.acquireMedia) {
-        try { S.localStream = await opts.acquireMedia({ video: S.wantCam }); }
+        try { S.localStream = await opts.acquireMedia({ video: S.wantCam });
+          S.rawHasMic = true; }
         catch (e) { S.localStream = new MediaStream();
           msg('No microphone/camera available (' + e.message + '). You can still join to watch/listen; allow permission, then tap “No mic — tap to retry”.'); }
         return S.localStream;
@@ -142,11 +147,20 @@
     function buildChain() {
       if (opts.acquireMedia || !S.localStream) return;
       const rawAudio = S.localStream.getAudioTracks();
-      if (!rawAudio.length) { S.rawStream = S.localStream; return; }
+      S.rawHasMic = rawAudio.length > 0;
       S.rawStream = S.localStream;
       try {
-        S.audioCtx = S.audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        const eng = engine();
+        S.audioCtx = (eng && eng.ctx) || S.audioCtx || new (window.AudioContext || window.webkitAudioContext)();
         const ctx = S.audioCtx;
+        if (eng) eng.ensure(ctx);
+        if (!rawAudio.length) {
+          // No mic: still publish the mix-bus track so added sound sources
+          // (music file, USB mixer, tone) can be heard by everyone.
+          if (eng) S.localStream = new MediaStream([eng.track(),
+            ...S.rawStream.getVideoTracks()]);
+          return;
+        }
         if (!S.chain) {
           const gate = ctx.createGain();
           const bass = ctx.createBiquadFilter(); bass.type = 'lowshelf'; bass.frequency.value = 200;
@@ -156,9 +170,10 @@
           const gain = ctx.createGain();
           const limiter = ctx.createDynamicsCompressor();
           limiter.threshold.value = -3; limiter.ratio.value = 20; limiter.attack.value = 0.002;
-          const dest = ctx.createMediaStreamDestination();
+          const dest = eng ? eng.dest : ctx.createMediaStreamDestination();
           gate.connect(bass); bass.connect(mid); mid.connect(treble); treble.connect(comp);
-          comp.connect(gain); gain.connect(limiter); limiter.connect(dest);
+          comp.connect(gain); gain.connect(limiter);
+          limiter.connect(eng ? eng.primaryIn : dest);
           S.chain = { gate, bass, mid, treble, comp, gain, limiter, dest, src: null, rawAn: null };
         }
         if (S.chain.src) { try { S.chain.src.disconnect(); } catch {} }
@@ -166,7 +181,7 @@
         S.chain.rawAn = ctx.createAnalyser(); S.chain.rawAn.fftSize = 512;
         S.chain.src.connect(S.chain.rawAn);
         S.chain.src.connect(S.chain.gate);
-        S.localStream = new MediaStream([...S.chain.dest.stream.getAudioTracks(),
+        S.localStream = new MediaStream([eng ? eng.track() : S.chain.dest.stream.getAudioTracks()[0],
           ...S.rawStream.getVideoTracks()]);
         applyMixerToChain();
       } catch (e) { console.warn('mixer chain', e); }
@@ -181,17 +196,24 @@
       c.comp.ratio.setTargetAtTime(m.compressor ? 4 : 1, t, 0.03);
       c.gain.gain.setTargetAtTime(m.gain / 100, t, 0.03);
       if (!m.gate) c.gate.gain.setTargetAtTime(1, t, 0.03);
+      const eng = engine(); if (eng && eng.ctx) eng.applyMaster(m);
     }
     function saveMixer() {
       if (!S.mixer) return;
+      const eng = engine();
+      if (eng && eng.ctx) S.mixer.sources = eng.configs();
       S.mixer = SoundRoomMixer.save(opts.roomId, S.mixer);
+      if (eng && eng.ctx) eng.applyMaster(S.mixer);
       applyMixerToChain(); applyRemoteGains();
       window.dispatchEvent(new CustomEvent('sr-mixer-change',
         { detail: { roomId: opts.roomId, role, mixer: S.mixer } }));
     }
     function applyTracks() {
       if (!S.localStream) return;
-      S.localStream.getAudioTracks().forEach(t => { t.enabled = effMic(); });
+      const eng = engine();
+      if (eng && eng.ctx) { eng.publishMuted = !publishAllowed();
+        eng.setPrimary({ muted: !effMic() }); eng.applyGains(); }
+      else S.localStream.getAudioTracks().forEach(t => { t.enabled = effMic(); });
       if (!S.screenStream) S.localStream.getVideoTracks().forEach(t => { t.enabled = effCam(); });
       const pv = $('.preview');
       if (pv.srcObject !== S.localStream) pv.srcObject = S.localStream;
@@ -336,7 +358,10 @@
     }
     function applyTracksSoft() { // mode may have changed publish permission
       if (!S.localStream) return;
-      S.localStream.getAudioTracks().forEach(t => { t.enabled = effMic(); });
+      const eng2 = engine();
+      if (eng2 && eng2.ctx) { eng2.publishMuted = !publishAllowed();
+        eng2.setPrimary({ muted: !effMic() }); eng2.applyGains(); }
+      else S.localStream.getAudioTracks().forEach(t => { t.enabled = effMic(); });
       if (!S.screenStream) S.localStream.getVideoTracks().forEach(t => { t.enabled = effCam(); });
       syncButtons();
     }
@@ -504,6 +529,7 @@
       }).join(' • ');
     }
     setInterval(() => {
+      if (S.mixerOpen) updateSourceMeters();
       if (!S.joined) return;
       let best = null, bestLevel = 0.12;
       const data = new Uint8Array(256);
@@ -559,6 +585,7 @@
       };
       if (S.mixer) {
         fill('.mx-input', 'audioinput', 'microphone / USB mixer', S.mixer.inputId);
+        fill('.mx-src-device', 'audioinput', 'sound source device', '');
         fill('.mx-output', 'audiooutput', 'speaker', S.mixer.outputId);
       }
     }
@@ -622,7 +649,34 @@
             ${Object.entries(SoundRoomMixer.PRESETS).map(([k, v]) =>
               `<option value="${k}" ${m.preset === k ? 'selected' : ''}>${v.label}</option>`).join('')}
             <option value="custom" ${m.preset === 'custom' ? 'selected' : ''}>🎛️ Custom</option></select></div>
-          <div>${sliderRow('🔊 Master volume', 'mx-master', 0, 150, m.master, '%')}</div>
+          <div>${sliderRow('🔊 Master volume (what you hear)', 'mx-master', 0, 150, m.master, '%')}
+          ${sliderRow('📡 Programme master (what branches hear)', 'mx-prog-master', 0, 150, m.programmeMaster == null ? 100 : m.programmeMaster, '%')}
+          <div class="mx-meter"><div class="mx-meter-fill mx-master-fill"></div></div></div>
+        </div>
+        <div class="mx-sources-box">
+          <h3>🎛️ Sound sources <span class="small">(many at once — Mic 1 + USB mixer + music + tone, all mixed into the programme)</span></h3>
+          <div class="row">
+            <div><label>Add sound source — device</label>
+              <select class="mx-src-device"><option value="">Default sound source device</option></select></div>
+            <div><label>Source type</label><select class="mx-src-processing">
+              <option value="mixer">🎛️ Mixer / line-in / music (clean, no echo processing)</option>
+              <option value="mic">🎤 Microphone (echo + noise processing on)</option></select></div>
+          </div>
+          <div class="mx-btns">
+            <button class="secondary mx-add-device" type="button">➕ Add sound source</button>
+            <button class="secondary mx-add-tone" type="button">➕ Test tone source</button>
+            <button class="secondary mx-test-all" type="button">🧪 Test all sources</button>
+            <button class="secondary mx-restore-sources" type="button">↩️ Restore saved sources</button>
+          </div>
+          <label>🎵 Music / backing-track file (MP3/WAV — mixed into the programme)
+            <input type="file" class="mx-src-file" accept="audio/*,.mp3,.wav,.m4a,.ogg"></label>
+          <p class="small mx-src-msg">Add as many sources as your device allows. Solo one source to test it alone;
+          “Test all sources” solos each in turn. Everything mixes through the programme master into the
+          meeting, listen-only stream and recording — adding/removing a source never drops the programme.</p>
+          <label class="check"><input type="checkbox" class="mx-monitor" ${(engine() && engine().monitorOn) ? 'checked' : ''}>
+            🎧 Monitor programme in my speaker/headphones (hear sources while testing — use headphones, open speakers near mics can feedback)</label>
+          <p class="small mx-src-diag" aria-live="polite"></p>
+          <div class="mx-strips mx-source-strips"></div>
         </div>
         <div class="row">
           <div><label>🎙️ Input — microphone / USB mixer or interface</label>
@@ -651,6 +705,7 @@
             <label class="check"><input type="checkbox" class="mx-ec" ${m.echoCancellation ? 'checked' : ''}> Echo cancellation</label>
             <label class="check"><input type="checkbox" class="mx-ns" ${m.noiseSuppression ? 'checked' : ''}> Noise suppression</label>
             <label class="check"><input type="checkbox" class="mx-agc" ${m.autoGainControl ? 'checked' : ''}> Auto gain (browser)</label>
+            <div class="mx-btns"><button class="secondary mx-primary-solo ${(engine() && engine().primarySolo) ? 'on' : ''}" type="button">${(engine() && engine().primarySolo) ? '⭐ Solo on' : 'Solo main channel'}</button></div>
             <p class="small">Red ● = clipping: lower Gain or the physical mixer fader. Limiter protects the stream.</p>
           </div>
           ${remotes.map(p => {
@@ -668,7 +723,7 @@
           }).join('') || '<p class="small">Branch channels appear here when people join — each gets volume, mute, solo and a level meter.</p>'}
         </div>
       </div>`;
-      renderMixerDevices(); applyOutputDevice();
+      renderMixerDevices(); applyOutputDevice(); renderSources(); bindSourceControls();
       const bind = (cls, fn) => { const e = $('.' + cls); if (e) e.oninput = ev => fn(ev.target); };
       const num = (cls, field, unit) => bind(cls, t => {
         S.mixer[field] = Number(t.value); S.mixer.preset = 'custom';
@@ -676,7 +731,7 @@
         const ps = $('.mx-preset'); if (ps) ps.value = 'custom';
         saveMixer();
       });
-      num('mx-master', 'master', '%'); num('mx-gain', 'gain', '%');
+      num('mx-master', 'master', '%'); num('mx-prog-master', 'programmeMaster', '%'); num('mx-gain', 'gain', '%');
       num('mx-bass', 'bass', ' dB'); num('mx-mid', 'mid', ' dB'); num('mx-treble', 'treble', ' dB');
       num('mx-gate', 'gate', ''); num('mx-compth', 'compThreshold', ' dB');
       $('.mx-preset').onchange = e => {
@@ -700,6 +755,9 @@
         await reacquireForProcessing(true);
       };
       $('.mx-output').onchange = e => { S.mixer.outputId = e.target.value; saveMixer(); applyOutputDevice(); };
+      const psolo = $('.mx-primary-solo');
+      if (psolo) psolo.onclick = () => { const eng = engine(); eng.ensure();
+        eng.setPrimary({ solo: !eng.primarySolo }); renderMixer(); };
       $('.mx-test-speaker').onclick = async () => {
         try {
           S.audioCtx = S.audioCtx || new (window.AudioContext || window.webkitAudioContext)();
@@ -723,6 +781,256 @@
         strip.querySelector('.mx-chan-mute').onclick = () => { ch().muted = !ch().muted; saveMixer(); renderMixer(); };
         strip.querySelector('.mx-chan-solo').onclick = () => { ch().solo = !ch().solo; saveMixer(); renderMixer(); };
       });
+    }
+
+    /* ---------- many simultaneous sound sources ---------- */
+    function srcMsg(t) { const e = $('.mx-src-msg'); if (e) e.textContent = t; }
+    function sourceStripHtml(src, saved) {
+      const icon = src.type === 'file' ? '🎵' : src.type === 'tone' ? '🔔' : '🎙️';
+      const dup = SoundRoomMixer.duplicateDevices(
+        engine() ? engine().configs() : [], S.mixer.inputId).includes(src.id);
+      return `<div class="mx-strip mx-source" data-src="${esc(src.id)}">
+        <h4>${icon} <input class="mx-src-label" value="${esc(src.label || '')}" maxlength="60" aria-label="Source name">
+          <span class="mx-clip mx-src-clip" title="Clipping">●</span></h4>
+        <div class="mx-meter"><div class="mx-meter-fill mx-src-meter-fill" data-src-meter="${esc(src.id)}"></div></div>
+        <p class="small mx-src-status">${saved
+          ? '💾 Saved source — not connected yet.' + (src.type === 'file'
+            ? ' Pick the file again above to reconnect it (browsers cannot keep files).' : '')
+          : src.status === 'error' ? '⚠️ ' + esc(src.error || 'Could not connect')
+          : src.type === 'device' ? '🟢 Live device source' + (src.processing === 'mic'
+              ? ' • echo/noise processing ON' : ' • clean mixer/line feed, processing OFF')
+              + ' ⚠️ Feedback: keep speakers away from this mic or use headphones.'
+            : src.type === 'file' ? '🎵 Music file' + (src.fileName ? ': ' + esc(src.fileName) : '')
+            : '🔔 Test tone ' + src.freq + ' Hz'}</p>
+        ${dup ? '<p class="small">⚠️ Same physical device as another channel/main input — duplicate feeds can echo or sound hollow. That is allowed if your interface really has two feeds.</p>' : ''}
+        ${sliderRow('Gain', 'mx-src-gain', 0, 200, src.gain, '%')}
+        ${sliderRow('Bass', 'mx-src-bass', -15, 15, src.bass, ' dB')}
+        ${sliderRow('Mid', 'mx-src-mid', -15, 15, src.mid, ' dB')}
+        ${sliderRow('Treble', 'mx-src-treble', -15, 15, src.treble, ' dB')}
+        ${src.type === 'tone' ? sliderRow('Tone Hz', 'mx-src-freq', 100, 2000, src.freq, ' Hz') : ''}
+        ${src.type === 'file' && !saved ? `<label class="mx-row"><span>Seek</span>
+          <input type="range" class="mx-src-seek" min="0" max="100" value="0">
+          <b class="mx-src-time">0:00</b></label>
+          <label class="check"><input type="checkbox" class="mx-src-loop" ${src.loop ? 'checked' : ''}> Loop music</label>` : ''}
+        <div class="mx-btns">
+          ${saved && src.type !== 'file' ? '<button class="secondary mx-src-connect" type="button">Connect</button>' : ''}
+          ${!saved && src.type !== 'device' ? `<button class="secondary mx-src-play" type="button">${src.playing ? '⏸ Pause' : '▶ Play'}</button>` : ''}
+          <button class="secondary mx-src-mute ${src.muted ? 'on' : ''}" type="button">${src.muted ? '🔇 Muted' : 'Mute'}</button>
+          <button class="secondary mx-src-solo ${src.solo ? 'on' : ''}" type="button">${src.solo ? '⭐ Solo on' : 'Solo'}</button>
+          <button class="danger mx-src-remove" type="button">Remove</button>
+        </div></div>`;
+    }
+    function renderSources() {
+      const box = $('.mx-source-strips'); if (!box || !S.mixer) return;
+      const eng = engine();
+      const live = eng ? eng.list() : [];
+      const liveIds = new Set(live.map(x => x.id));
+      const saved = (S.mixer.sources || []).filter(x => !liveIds.has(x.id));
+      box.innerHTML = live.map(x => sourceStripHtml(x, false)).join('')
+        + saved.map(x => sourceStripHtml(x, true)).join('')
+        || '<p class="small">No extra sources yet. Add a second microphone, a USB mixer/interface, a music file, or a test tone above — they all play together through the programme master.</p>';
+      box.querySelectorAll('.mx-source').forEach(strip => {
+        const id = strip.dataset.src;
+        const isLive = liveIds.has(id);
+        const cfg = () => isLive ? eng.list().find(x => x.id === id)
+          : (S.mixer.sources || []).find(x => x.id === id);
+        const update = patch => {
+          if (isLive) eng.updateSource(id, patch);
+          else { const c = cfg(); if (c) Object.assign(c, patch); }
+          saveMixer();
+        };
+        const label = strip.querySelector('.mx-src-label');
+        label.onchange = () => update({ label: label.value.trim() });
+        const bindSlider = (cls, field, unit) => {
+          const e = strip.querySelector('.' + cls); if (!e) return;
+          e.oninput = () => { update({ [field]: Number(e.value) });
+            const v = strip.querySelector('.' + cls + '-val');
+            if (v) v.textContent = e.value + unit; };
+        };
+        bindSlider('mx-src-gain', 'gain', '%'); bindSlider('mx-src-bass', 'bass', ' dB');
+        bindSlider('mx-src-mid', 'mid', ' dB'); bindSlider('mx-src-treble', 'treble', ' dB');
+        bindSlider('mx-src-freq', 'freq', ' Hz');
+        strip.querySelector('.mx-src-mute').onclick = () => { update({ muted: !cfg().muted }); renderSources(); };
+        strip.querySelector('.mx-src-solo').onclick = () => { update({ solo: !cfg().solo }); renderSources(); };
+        strip.querySelector('.mx-src-remove').onclick = () => {
+          if (isLive) eng.removeSource(id);
+          S.mixer.sources = (S.mixer.sources || []).filter(x => x.id !== id);
+          saveMixer(); renderSources();
+          srcMsg('Source removed. The programme track kept playing — no dropout.');
+        };
+        const connect = strip.querySelector('.mx-src-connect');
+        if (connect) connect.onclick = async () => {
+          srcMsg('Connecting saved source… allow permission if asked.');
+          const s2 = await eng.addSource(cfg());
+          saveMixer(); renderSources();
+          srcMsg(s2.status === 'error' ? '⚠️ ' + s2.error
+            : '✅ ' + (s2.cfg.label || 'Source') + ' connected. Solo it to test alone.');
+        };
+        const play = strip.querySelector('.mx-src-play');
+        if (play) play.onclick = async () => {
+          try {
+            if (cfg().playing) eng.pauseSource(id); else await eng.playSource(id);
+          } catch (e) { srcMsg('⚠️ Play failed: ' + e.message); }
+          renderSources();
+        };
+        const seek = strip.querySelector('.mx-src-seek');
+        if (seek) seek.oninput = () => {
+          const s2 = eng.sources.get(id);
+          if (s2 && s2.el && isFinite(s2.el.duration))
+            s2.el.currentTime = (Number(seek.value) / 100) * s2.el.duration;
+        };
+        const loop = strip.querySelector('.mx-src-loop');
+        if (loop) loop.onchange = () => update({ loop: loop.checked });
+      });
+      updateSourceMeters();
+    }
+    function updateSourceMeters() {
+      const eng = engine(); if (!eng || !eng.ctx) return;
+      const levels = eng.levels();
+      el.querySelectorAll('[data-src-meter]').forEach(bar => {
+        const lvl = levels[bar.dataset.srcMeter] || 0;
+        bar.style.width = Math.min(100, lvl * 160) + '%';
+        bar.classList.toggle('hot', lvl > 0.85);
+        const strip = bar.closest('.mx-source');
+        const clip = strip && strip.querySelector('.mx-src-clip');
+        if (clip) clip.classList.toggle('clipping', lvl > 0.95);
+      });
+      const mf = $('.mx-master-fill');
+      if (mf) { const lvl = levels.__master || 0;
+        mf.style.width = Math.min(100, lvl * 160) + '%';
+        mf.classList.toggle('hot', lvl > 0.85); }
+      const diag = $('.mx-src-diag');
+      if (diag) {
+        const list = eng.list();
+        diag.textContent = list.length
+          ? '🔎 Sources: ' + list.map(x => {
+              const lvl = Math.round((levels[x.id] || 0) * 100);
+              return `${x.label || x.type}: ${x.status === 'error' ? '⚠️ error'
+                : lvl > 2 ? '🔊 active ' + lvl + '%' : 'silent ' + lvl + '%'}${x.muted ? ' (muted)' : ''}${x.solo ? ' (solo)' : ''}`;
+            }).join(' • ') + ` • Programme master ${Math.round((levels.__master || 0) * 100)}%`
+          : '';
+      }
+      // music seek positions
+      el.querySelectorAll('.mx-source').forEach(strip => {
+        const s2 = eng.sources.get(strip.dataset.src);
+        const seek = strip.querySelector('.mx-src-seek');
+        const time = strip.querySelector('.mx-src-time');
+        if (s2 && s2.el && seek && document.activeElement !== seek
+            && isFinite(s2.el.duration) && s2.el.duration > 0) {
+          seek.value = Math.round((s2.el.currentTime / s2.el.duration) * 100);
+          if (time) time.textContent = Math.floor(s2.el.currentTime / 60) + ':'
+            + String(Math.floor(s2.el.currentTime % 60)).padStart(2, '0');
+        }
+      });
+    }
+    function bindSourceControls() {
+      const eng = engine(); if (!eng) return;
+      const addDev = $('.mx-add-device');
+      if (addDev) addDev.onclick = async () => {
+        eng.ensure();
+        const deviceId = ($('.mx-src-device') || {}).value || '';
+        const processing = ($('.mx-src-processing') || {}).value || 'mixer';
+        const label = SoundRoomMixer.nextSourceLabel(
+          [...eng.configs(), ...(S.mixer.sources || [])], 'device');
+        srcMsg('Adding ' + label + '… allow microphone permission if asked. '
+          + 'Browsers may limit how many devices can run at once.');
+        const s2 = await eng.addSource({ type: 'device', deviceId, processing, label,
+          gain: 100, muted: false, solo: false });
+        saveMixer(); renderSources(); await listDevices();
+        const dup = SoundRoomMixer.duplicateDevices(eng.configs(), S.mixer.inputId).includes(s2.cfg.id);
+        srcMsg(s2.status === 'error'
+          ? '⚠️ Could not add source: ' + s2.error + ' — the device may be busy in another app, permission was denied, or this browser limits simultaneous devices.'
+          : '✅ ' + s2.cfg.label + ' added and live in the mix.' + (dup
+            ? ' ⚠️ Same physical device as another channel — watch for echo/hollow sound.' : '')
+            + ' Solo it to test alone, or add another source.');
+      };
+      const addTone = $('.mx-add-tone');
+      if (addTone) addTone.onclick = async () => {
+        eng.ensure();
+        const label = SoundRoomMixer.nextSourceLabel(eng.configs(), 'tone');
+        const s2 = await eng.addSource({ type: 'tone', label, gain: 60, freq: 440 });
+        saveMixer(); renderSources();
+        srcMsg('🔔 ' + label + ' added. Press Play on its strip — branches should hear the tone through the programme master.');
+      };
+      const fileIn = $('.mx-src-file');
+      if (fileIn) fileIn.onchange = async () => {
+        const file = fileIn.files && fileIn.files[0]; if (!file) return;
+        eng.ensure();
+        const s2 = await eng.addSource({ type: 'file', gain: 80, loop: true }, file);
+        saveMixer(); renderSources();
+        srcMsg(s2.status === 'error' ? '⚠️ Music file failed: ' + s2.error
+          : '🎵 ' + s2.cfg.label + ' added. Press Play — it mixes under the preaching through the programme master. Echo processing is off for music.');
+        fileIn.value = '';
+      };
+      const restore = $('.mx-restore-sources');
+      if (restore) restore.onclick = async () => {
+        eng.ensure();
+        const liveIds = new Set(eng.list().map(x => x.id));
+        const saved = (S.mixer.sources || []).filter(x => !liveIds.has(x.id));
+        if (!saved.length) { srcMsg('No saved sources to restore on this device.'); return; }
+        let okCount = 0; const notes = [];
+        for (const cfg of saved) {
+          if (cfg.type === 'file') { notes.push(cfg.label + ': pick the file again'); continue; }
+          const s2 = await eng.addSource(cfg);
+          if (s2.status === 'error') notes.push((cfg.label || cfg.type) + ': ' + s2.error);
+          else okCount++;
+        }
+        saveMixer(); renderSources();
+        srcMsg('↩️ Restored ' + okCount + ' source(s).' + (notes.length ? ' ⚠️ ' + notes.join('; ') : ''));
+      };
+      const monitor = $('.mx-monitor');
+      if (monitor) monitor.onchange = () => { eng.ensure(); eng.setMonitor(monitor.checked);
+        srcMsg(monitor.checked ? '🎧 Monitor on — you now hear the full programme mix. Headphones recommended.'
+          : '🎧 Monitor off.'); };
+      const testAll = $('.mx-test-all');
+      if (testAll) testAll.onclick = () => testAllSources();
+    }
+    async function testAllSources() {
+      const eng = engine(); if (!eng) return;
+      eng.ensure();
+      const token = ++S.testAllToken;
+      const list = eng.list();
+      if (!list.length) { srcMsg('Add a sound source first, then Test all sources solos each one in turn.'); return; }
+      const snapshot = list.map(x => ({ id: x.id, solo: x.solo, muted: x.muted }));
+      const primarySoloWas = eng.primarySolo;
+      const results = [];
+      const wait = ms => new Promise(r => setTimeout(r, ms));
+      try {
+        for (const src of list) {
+          if (token !== S.testAllToken) return;
+          eng.setPrimary({ solo: false });
+          for (const x of eng.list())
+            eng.updateSource(x.id, { solo: x.id === src.id, muted: false });
+          if (src.type !== 'device') { try { await eng.playSource(src.id); } catch {} }
+          renderSources();
+          srcMsg('🧪 Testing ' + (src.label || src.type) + ' alone — '
+            + (src.type === 'device' ? 'speak or play into it now…' : 'listen…'));
+          banner('🧪 Testing source: ' + esc(src.label || src.type), 2600);
+          let peak = 0;
+          for (let i = 0; i < 25 && token === S.testAllToken; i++) {
+            peak = Math.max(peak, eng.levels()[src.id] || 0);
+            await wait(100);
+          }
+          results.push((src.label || src.type) + ': '
+            + (peak > 0.02 ? '🔊 heard, peak ' + Math.round(peak * 100) + '%'
+              : '🔇 silent — check device, gain, permission'));
+        }
+        // main channel last
+        eng.setPrimary({ solo: true });
+        for (const x of eng.list()) eng.updateSource(x.id, { solo: false });
+        renderSources();
+        srcMsg('🧪 Testing main channel alone — speak now…');
+        await wait(2000);
+      } finally {
+        if (token === S.testAllToken) {
+          for (const snap of snapshot) eng.updateSource(snap.id, snap);
+          eng.setPrimary({ solo: primarySoloWas });
+          saveMixer(); renderSources();
+          srcMsg('🧪 Test all done. ' + results.join(' • ')
+            + '. Solo/mute settings restored.');
+          banner('🧪 Source test finished — see mixer for results.', 5000);
+        }
+      }
     }
     async function reacquireForProcessing(force) {
       // Echo/noise/auto-gain and input device live in getUserMedia constraints,
@@ -934,12 +1242,20 @@
         }, 1600);
       } catch (e) { banner('⚠️ Test sound failed: ' + e.message, 5000); }
     };
-    $('.b-mixer').onclick = async () => {
+    async function toggleMixer() {
       S.mixerOpen = !S.mixerOpen;
-      $('.b-mixer').classList.toggle('on', S.mixerOpen);
+      const panel = $('.mixer-panel');
+      // Panel lives in the lobby before joining (test sources early),
+      // and in the meeting after joining.
+      (S.joined ? $('.meeting') : $('.lobby')).appendChild(panel);
+      const bm = $('.b-mixer'); if (bm) bm.classList.toggle('on', S.mixerOpen);
       renderMixer();
       if (S.mixerOpen) { await listDevices(); renderMixer(); }
-    };
+      else renderMixer();
+    }
+    $('.b-mixer').onclick = toggleMixer;
+    const lobbyMixerBtn = $('.lobby-mixer');
+    if (lobbyMixerBtn) lobbyMixerBtn.onclick = toggleMixer;
     $('.b-people').onclick = () => {
       S.peopleOpen = !S.peopleOpen; S.chatOpen = false;
       $('.sidebar').style.display = S.peopleOpen ? 'block' : 'none';
@@ -1073,6 +1389,8 @@
       S.joined = true; S.leaving = false; S.admitted = true;
       $('.lobby').style.display = 'none';
       $('.meeting').style.display = 'block';
+      $('.meeting').appendChild($('.mixer-panel')); // keep sources panel visible after joining
+      if (S.mixerOpen) renderMixer();
       if (S.localStream) watchLevel(S.selfId, S.localStream);
       connect(); renderHeader(); renderTiles(); syncButtons(); renderMixer(); listDevices();
       if (!publishAllowed()) banner('📺 Broadcast mode: watch and listen. Raise your hand or chat to respond.', 6000);
@@ -1084,10 +1402,16 @@
       send({ type: 'leave' });
       closeAllPcs();
       try { S.ws && S.ws.close(); } catch {}
-      if (!opts.acquireMedia && S.localStream) S.localStream.getTracks().forEach(t => t.stop());
+      if (!opts.acquireMedia && S.localStream) {
+        const engT = engine() && engine().track();
+        S.localStream.getTracks().forEach(t => { if (t !== engT) t.stop(); });
+        if (S.rawStream) S.rawStream.getTracks().forEach(t => t.stop());
+        S.rawHasMic = null; S.chain = S.chain; // mix bus + sources survive leaving
+      }
       S.localStream = null;
       $('.meeting').style.display = 'none';
       $('.lobby').style.display = 'block';
+      $('.lobby').appendChild($('.mixer-panel'));
       msg('You left the meeting. Join again anytime.');
     }
     $('.b-leave').onclick = leave;

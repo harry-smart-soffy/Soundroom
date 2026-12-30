@@ -254,6 +254,8 @@ async function host(id) {
       chain.comp.threshold.setTargetAtTime(mixer.compressor ? mixer.compThreshold : 0, t, 0.03);
       chain.comp.ratio.setTargetAtTime(mixer.compressor ? 4 : 1, t, 0.03);
       gainNode.gain.setTargetAtTime(muted ? 0 : mixer.gain / 100, t, 0.03);
+      if (window.SoundRoomMixer && SoundRoomMixer.engine.ctx)
+        SoundRoomMixer.engine.applyMaster(mixer);
       if (!mixer.gate) chain.gate.gain.setTargetAtTime(1, t, 0.03);
       const g = $('gain');
       if (g && document.activeElement !== g) { g.value = mixer.gain; $('gainVal').textContent = mixer.gain + '%'; }
@@ -284,7 +286,9 @@ async function host(id) {
         video: !!withCam });
       if (stream) stream.getTracks().forEach(t => t.stop());
       stream = s;
-      ctx = ctx || new (window.AudioContext || window.webkitAudioContext)();
+      const eng = window.SoundRoomMixer && SoundRoomMixer.engine;
+      ctx = (eng && eng.ctx) || ctx || new (window.AudioContext || window.webkitAudioContext)();
+      if (eng) eng.ensure(ctx);
       if (!chain) {
         const gate = ctx.createGain();
         const bass = ctx.createBiquadFilter(); bass.type = 'lowshelf'; bass.frequency.value = 200;
@@ -295,9 +299,13 @@ async function host(id) {
         const limiter = ctx.createDynamicsCompressor();
         limiter.threshold.value = -3; limiter.ratio.value = 20; limiter.attack.value = 0.002;
         analyser = ctx.createAnalyser(); analyser.fftSize = 512;
-        dest = ctx.createMediaStreamDestination();
+        // Published track = multi-source mix bus: host mic + every added
+        // sound source (USB mixer, music file, tone) reach the meeting,
+        // listen-only HLS and the server recording through this one track.
+        dest = eng ? eng.dest : ctx.createMediaStreamDestination();
         gate.connect(bass); bass.connect(mid); mid.connect(treble); treble.connect(comp);
-        comp.connect(gainNode); gainNode.connect(limiter); limiter.connect(dest);
+        comp.connect(gainNode); gainNode.connect(limiter);
+        limiter.connect(eng ? eng.primaryIn : dest);
         gainNode.connect(analyser);
         chain = { gate, bass, mid, treble, comp, limiter, src: null, rawAn: null };
         const data = new Uint8Array(analyser.frequencyBinCount);
@@ -338,6 +346,8 @@ async function host(id) {
     $('mute').onclick = () => { muted = !muted; applyHostMixer();
       $('mute').textContent = muted ? 'Unmute' : 'Mute'; };
     $('test5').onclick = () => {
+      if (!dest && window.SoundRoomMixer && SoundRoomMixer.engine.ctx)
+        dest = SoundRoomMixer.engine.dest;
       const chunks = []; const mr = new MediaRecorder(dest.stream);
       mr.ondataavailable = e => chunks.push(e.data);
       mr.onstop = () => { const a = $('testAudio'); a.src = URL.createObjectURL(new Blob(chunks, { type: mr.mimeType })); a.style.display = 'block'; a.play(); };
@@ -362,7 +372,13 @@ async function host(id) {
           $('liveMsg').textContent = 'Joining the video meeting so branches can hear and talk with you…';
           await meetingHandle.join();
         }
-        await ensureMic(false);
+        try { await ensureMic(false); }
+        catch (micErr) {
+          const eng = window.SoundRoomMixer && SoundRoomMixer.engine;
+          if (!eng || !eng.sources.size) throw micErr;
+          dest = eng.dest; // sources-only programme (e.g. music + USB mixer)
+          $('liveMsg').textContent = '🎛️ No main microphone — going live with added sound sources only.';
+        }
         const proto = location.protocol === 'https:' ? 'wss' : 'ws';
         ws = new WebSocket(`${proto}://${location.host}/ws/host/${id}?token=${encodeURIComponent(token)}`);
         ws.binaryType = 'arraybuffer';

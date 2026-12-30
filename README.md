@@ -32,6 +32,17 @@ Separate product — it does not touch VOXA.
   Prayer, Podcast/Audio-only, Branch Meeting. Settings persist per room/device. Host strip shapes
   the meeting, listen-only HLS, and server recording; a physical mixer's own faders still act
   before its USB feed.
+- **🎛️ Many sound sources at once:** in the mixer (lobby or meeting) tap **Add sound source**
+  to add extra channels alongside the main mic — a second microphone, USB mixer/interface,
+  line-in or headset (each with name, gain, 3-band EQ, mute/solo, level meter, clipping,
+  remove), a **music/backing-track file** (MP3/WAV, play/pause/seek/loop), or a **test-tone**
+  source. All sources mix through the programme master bus (compressor + limiter) into the one
+  published track for the meeting, listen-only HLS and recording; adding/removing a source never
+  drops the programme. **Solo** tests one source alone; **Test all sources** solos each in turn
+  and reports heard/silent. Mixer/line/music sources default to clean feed (echo processing off);
+  microphone sources can enable it. Source setup persists per room/device (music files must be
+  re-picked — browsers cannot keep files). Browsers may limit simultaneous devices, and picking
+  the same physical device twice can echo (the board warns).
 - Live transport: host `MediaRecorder` → WebSocket → server `ffmpeg` → **HLS** for listeners
   (reliable, works on phones; a few seconds behind real time). Listener waiting room, live status,
   listener count.

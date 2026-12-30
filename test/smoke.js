@@ -176,9 +176,11 @@ function wsClient(port, p) {
     guestWs.send({ type: 'signal', to: 'hostpeer', data: { description: { type: 'offer', sdp: 'fake-sdp' } } });
     const relayed = await hostWs.waitFor(m => m.type === 'signal');
     ok('WebRTC signal relayed peer-to-peer', relayed.from === 'guestpeer' && relayed.data.description.sdp === 'fake-sdp');
-    guestWs.send({ type: 'chat', text: 'Amen from Ikeja' });
+    guestWs.send({ type: 'chat', text: 'Amen from Ikeja', msgId: 'guestpeer-1-abc' });
     const chat = await hostWs.waitFor(m => m.type === 'chat');
     ok('chat broadcast with branch', chat.text === 'Amen from Ikeja' && chat.branch === 'Ikeja');
+    const chatEcho = await guestWs.waitFor(m => m.type === 'chat');
+    ok('chat echo carries msgId for client dedupe (no duplicates)', chatEcho.msgId === 'guestpeer-1-abc');
     guestWs.send({ type: 'host-control', action: 'mute', target: 'hostpeer' });
     const denied = await guestWs.waitFor(m => m.type === 'error');
     ok('participant cannot use host controls', /Host controls/.test(denied.message));

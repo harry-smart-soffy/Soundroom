@@ -12,7 +12,8 @@
       room: opts.room || {}, peers: new Map(), pcs: new Map(), tiles: new Map(),
       selfId: sessionStorage.getItem('sr-peer-' + opts.roomId) || Math.random().toString(36).slice(2, 12),
       ws: null, joined: false, admitted: false, leaving: false, reconnectMs: 1000,
-      wantMic: true, wantCam: true, hand: false, screenStream: null,
+      wantMic: opts.defaultMic !== false, wantCam: opts.defaultCam !== false, hand: false, screenStream: null,
+      mediaTried: false, chatIds: new Set(),
       localStream: null, layout: 'gallery', pinnedId: null, spotlightId: null,
       activeSpeaker: null, levels: new Map(), analysers: new Map(),
       audioCtx: null, composite: null, chatOpen: false, peopleOpen: false,
@@ -66,6 +67,7 @@
               <button class="b-share secondary" type="button">🖥 Share</button>
               <button class="b-hand secondary" type="button">✋ Hand</button>
               <button class="b-react secondary" type="button">🙏 Amen</button>
+              <button class="b-tone secondary" type="button">🔔 Test sound</button>
               <button class="b-people secondary" type="button">👥 People</button>
               <button class="b-chat secondary" type="button">💬 Chat</button>
               <button class="b-layout secondary" type="button">⭐ Spotlight</button>
@@ -95,13 +97,17 @@
       if (ms) setTimeout(() => { if (b.innerHTML === html) b.style.display = 'none'; }, ms);
     };
     const publishAllowed = () => role === 'host' || (S.room.mode || 'meeting') === 'meeting';
-    const effMic = () => S.wantMic && publishAllowed();
-    const effCam = () => S.wantCam && publishAllowed();
+    const hasMic = () => !!(S.localStream && S.localStream.getAudioTracks().some(t => t.readyState === 'live'));
+    const hasCam = () => !!(S.localStream && S.localStream.getVideoTracks().some(t => t.readyState === 'live'));
+    const effMic = () => S.wantMic && hasMic() && publishAllowed();
+    const effCam = () => S.wantCam && hasCam() && publishAllowed();
 
     /* ---------- local media ---------- */
     async function acquire() {
       if (opts.acquireMedia) {
-        S.localStream = await opts.acquireMedia({ video: S.wantCam });
+        try { S.localStream = await opts.acquireMedia({ video: S.wantCam }); }
+        catch (e) { S.localStream = new MediaStream();
+          msg('No microphone/camera available (' + e.message + '). You can still join to watch/listen; allow permission, then tap “No mic — tap to retry”.'); }
         return S.localStream;
       }
       const micId = $('.dev-mic').value, camId = $('.dev-cam').value;
@@ -125,7 +131,7 @@
       if (!S.screenStream) S.localStream.getVideoTracks().forEach(t => { t.enabled = effCam(); });
       const pv = $('.preview');
       if (pv.srcObject !== S.localStream) pv.srcObject = S.localStream;
-      $('.lobby-off').style.display = effCam() && S.localStream.getVideoTracks().length ? 'none' : 'flex';
+      $('.lobby-off').style.display = effCam() ? 'none' : 'flex';
       syncButtons(); sendState();
       const self = S.peers.get(S.selfId);
       if (self) { self.mic = effMic(); self.camera = effCam() || !!S.screenStream; }
@@ -134,10 +140,12 @@
     function syncButtons() {
       const set = (sel, on, label) => { const b = $(sel); if (!b) return;
         b.textContent = label; b.classList.toggle('off', !on); };
-      set('.t-mic', S.wantMic, S.wantMic ? '🎤 Mic on' : '🔇 Mic off');
-      set('.t-cam', S.wantCam, S.wantCam ? '📷 Camera on' : '🚫 Camera off');
-      set('.b-mic', effMic(), effMic() ? '🎤 Mic on' : '🔇 Mic off');
-      set('.b-cam', effCam(), effCam() ? '📷 Camera on' : '🚫 Camera off');
+      const micLabel = !S.mediaTried ? '🎤 Mic — not tested' : !hasMic() ? '🚫 No mic — tap to retry'
+        : effMic() ? '🎤 Mic on' : '🔇 Mic off';
+      const camLabel = !S.mediaTried ? '📷 Camera — not tested' : !hasCam() ? '🚫 No camera — tap to retry'
+        : effCam() ? '📷 Camera on' : '🚫 Camera off';
+      set('.t-mic', effMic(), micLabel); set('.t-cam', effCam(), camLabel);
+      set('.b-mic', effMic(), micLabel); set('.b-cam', effCam(), camLabel);
       const hb = $('.b-hand'); if (hb) hb.classList.toggle('on', S.hand);
       const sb = $('.b-share'); if (sb) { sb.classList.toggle('on', !!S.screenStream);
         sb.textContent = S.screenStream ? '🖥 Stop share' : '🖥 Share'; }
@@ -171,12 +179,18 @@
     }
     async function testMedia() {
       msg('Asking for camera & microphone permission…');
-      await acquire(); applyTracks(); await listDevices(); levelMeter();
-      if (S.localStream.getTracks().length) msg('✅ Looking good. Check your picture and mic level, then join.');
+      await acquire(); S.mediaTried = true; applyTracks(); await listDevices(); levelMeter();
+      if (hasMic() && hasCam()) msg('✅ Camera and microphone working. Check your picture and mic level, then join.');
+      else if (hasMic()) msg('🎤 Microphone working, no camera. You can join and speak; tap “No camera” to retry camera permission.');
+      else if (hasCam()) msg('📷 Camera working, no microphone. Others will see but not hear you; tap “No mic” to retry.');
+      else if (!msg) {}
+      syncButtons();
     }
     $('.test-btn').onclick = testMedia;
-    $('.t-mic').onclick = async () => { S.wantMic = !S.wantMic; if (!S.localStream) await testMedia(); applyTracks(); };
-    $('.t-cam').onclick = async () => { S.wantCam = !S.wantCam; if (!S.localStream) await testMedia(); applyTracks(); };
+    $('.t-mic').onclick = async () => { if (!hasMic()) { S.wantMic = true; await testMedia(); }
+      else { S.wantMic = !S.wantMic; applyTracks(); } };
+    $('.t-cam').onclick = async () => { if (!hasCam()) { S.wantCam = true; await testMedia(); }
+      else { S.wantCam = !S.wantCam; applyTracks(); } };
     $('.dev-mic').onchange = $('.dev-cam').onchange = async () => {
       const old = S.localStream; await acquire();
       if (old) old.getTracks().forEach(t => t.stop());
@@ -261,6 +275,8 @@
     }
     function renderHeader() {
       const admitted = [...S.peers.values()].filter(p => p.admitted);
+      if (S.joined && S.admitted && !admitted.some(p => p.id === S.selfId))
+        admitted.push({ id: S.selfId, admitted: true });
       const waiting = [...S.peers.values()].filter(p => !p.admitted);
       $('.m-count').textContent = `👥 ${admitted.length} in meeting` + (waiting.length ? ` • ⏳ ${waiting.length} waiting` : '');
       $('.m-mode').textContent = (S.room.mode === 'broadcast' ? '📺 Broadcast mode' : '🎥 Meeting mode')
@@ -407,7 +423,8 @@
 
     /* ---------- tiles / stage ---------- */
     function initials(name) {
-      return (name || '?').split(/\s+/).slice(0, 2).map(w => w[0] || '').join('').toUpperCase() || '?';
+      const letters = (name || '').split(/\s+/).map(w => (w.match(/[\p{L}\p{N}]/u) || [''])[0]).filter(Boolean);
+      return letters.slice(0, 2).join('').toUpperCase() || '?';
     }
     function tileFor(p) {
       let tile = S.tiles.get(p.id);
@@ -500,6 +517,7 @@
       });
     }
     function addChat(m) {
+      if (m.msgId) { if (S.chatIds.has(m.msgId)) return; S.chatIds.add(m.msgId); }
       const log = $('.chat-log');
       const div = document.createElement('div');
       div.className = 'chat-msg';
@@ -516,20 +534,42 @@
     }
 
     /* ---------- toolbar ---------- */
-    $('.b-mic').onclick = () => {
+    $('.b-mic').onclick = async () => {
       if (!publishAllowed()) return banner('📺 Broadcast mode — only the host can speak. Raise your hand or use chat.', 5000);
+      if (!hasMic()) { S.wantMic = true; await testMedia(); replaceTracks(); applyTracks();
+        banner(hasMic() ? '🎤 Microphone connected — you can speak now.' : '🚫 Still no microphone. Allow mic permission in the browser address bar, check the device, then tap again. You can use 🔔 Test sound meanwhile.', 7000); return; }
       S.wantMic = !S.wantMic; applyTracks();
     };
     $('.b-cam').onclick = async () => {
       if (!publishAllowed()) return banner('📺 Broadcast mode — only the host is on camera.', 5000);
-      S.wantCam = !S.wantCam;
-      if (S.wantCam && S.localStream && !S.localStream.getVideoTracks().length) {
-        await acquire(); replaceTracks();
-      }
-      applyTracks();
+      if (!hasCam()) { S.wantCam = true; await testMedia(); replaceTracks(); applyTracks();
+        banner(hasCam() ? '📷 Camera connected.' : '🚫 Still no camera. Allow camera permission in the browser address bar, then tap again.', 7000); return; }
+      S.wantCam = !S.wantCam; applyTracks();
     };
     $('.b-hand').onclick = () => { S.hand = !S.hand; syncButtons(); sendState(); renderTiles(); renderPeople(); };
     $('.b-react').onclick = () => { send({ type: 'reaction', emoji: '🙏' }); floatReaction('🙏', S.name); };
+    $('.b-tone').onclick = async () => {
+      if (!publishAllowed()) return banner('📺 Broadcast mode — only the host can send sound.', 5000);
+      try {
+        S.audioCtx = S.audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        await S.audioCtx.resume();
+        const dest = S.audioCtx.createMediaStreamDestination();
+        if (hasMic()) S.audioCtx.createMediaStreamSource(new MediaStream(S.localStream.getAudioTracks())).connect(dest);
+        const osc = S.audioCtx.createOscillator(), g = S.audioCtx.createGain();
+        osc.frequency.value = 880; g.gain.setValueAtTime(0.0001, S.audioCtx.currentTime);
+        g.gain.exponentialRampToValueAtTime(0.25, S.audioCtx.currentTime + 0.05);
+        g.gain.exponentialRampToValueAtTime(0.0001, S.audioCtx.currentTime + 1.1);
+        osc.connect(g); g.connect(dest); osc.start(); osc.stop(S.audioCtx.currentTime + 1.15);
+        const toneTrack = dest.stream.getAudioTracks()[0];
+        for (const { pc } of S.pcs.values()) {
+          const sender = pc.getSenders().find(x => x.track && x.track.kind === 'audio');
+          if (sender) await sender.replaceTrack(toneTrack); else pc.addTrack(toneTrack, dest.stream);
+        }
+        watchLevel(S.selfId, dest.stream);
+        banner('🔔 Test sound sent — others should hear a short beep and see your tile light up.', 5000);
+        setTimeout(() => replaceTracks(), 1300);
+      } catch (e) { banner('⚠️ Test sound failed: ' + e.message, 5000); }
+    };
     $('.b-people').onclick = () => {
       S.peopleOpen = !S.peopleOpen; S.chatOpen = false;
       $('.sidebar').style.display = S.peopleOpen ? 'block' : 'none';
@@ -544,8 +584,9 @@
     const sendChat = () => {
       const input = $('.chat-input'); const text = input.value.trim();
       if (!text) return; input.value = '';
-      send({ type: 'chat', text });
-      addChat({ from: S.selfId, name: S.name || 'You', branch: S.branch, text });
+      const msgId = S.selfId + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+      send({ type: 'chat', text, msgId });
+      addChat({ msgId, from: S.selfId, name: S.name || 'You', branch: S.branch, text });
     };
     $('.chat-send').onclick = sendChat;
     $('.chat-input').addEventListener('keydown', e => { if (e.key === 'Enter') sendChat(); });
@@ -654,17 +695,19 @@
     }
 
     /* ---------- join / leave ---------- */
-    $('.join-btn').onclick = async () => {
-      S.name = $('.f-name').value.trim() || (role === 'host' ? 'Host' : 'Guest');
-      S.branch = $('.f-branch').value.trim();
+    async function joinMeeting() {
+      if (S.joined) return;
+      S.name = $('.f-name').value.trim() || S.name || (role === 'host' ? 'Host' : 'Guest');
+      S.branch = $('.f-branch').value.trim() || S.branch;
       if (!S.localStream) await testMedia();
-      S.joined = true; S.leaving = false;
+      S.joined = true; S.leaving = false; S.admitted = true;
       $('.lobby').style.display = 'none';
       $('.meeting').style.display = 'block';
       if (S.localStream) watchLevel(S.selfId, S.localStream);
       connect(); renderHeader(); renderTiles(); syncButtons();
       if (!publishAllowed()) banner('📺 Broadcast mode: watch and listen. Raise your hand or chat to respond.', 6000);
-    };
+    }
+    $('.join-btn').onclick = joinMeeting;
     function leave() {
       S.leaving = true; S.joined = false;
       stopComposite(); stopShare();
@@ -680,7 +723,7 @@
     $('.b-leave').onclick = leave;
     window.addEventListener('beforeunload', () => { if (S.joined) send({ type: 'leave' }); });
     syncButtons();
-    return { leave, state: S };
+    return { leave, state: S, join: joinMeeting, isJoined: () => S.joined };
   }
 
   window.SoundRoomMeeting = { mount };

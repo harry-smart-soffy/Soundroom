@@ -238,7 +238,7 @@ function handleMeetingSocket(req, socket, url, r) {
       }
       case 'chat': {
         const text = clean(msg.text, 500); if (!text) break;
-        broadcastMeeting(r, { type: 'chat', from: peerId, name: peer.name, branch: peer.branch, text, at: Date.now() });
+        broadcastMeeting(r, { type: 'chat', msgId: clean(msg.msgId, 80), from: peerId, name: peer.name, branch: peer.branch, text, at: Date.now() });
         break;
       }
       case 'reaction': {

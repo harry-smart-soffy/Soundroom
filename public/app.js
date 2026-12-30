@@ -174,7 +174,7 @@ async function host(id) {
       </div>
       <div class="card"><div id="hostMeeting"></div>
       <p class="small">Join the video meeting here so branches can see and hear each other.
-      “Go live” below also sends your voice to listen-only people and records it on the server.</p></div>
+      “Go live” below joins this meeting automatically, sends your voice to listen-only people, and records it on the server — one button, two-way talk included.</p></div>
       <div class="card"><h2>🎤 Microphone test</h2>
         <button id="micBtn">Turn on microphone</button>
         <button class="secondary" id="camBtn">Camera preview (optional)</button>
@@ -206,7 +206,7 @@ async function host(id) {
       </div>`;
     let stream = null, ctx = null, gainNode = null, dest = null, analyser = null;
     let muted = false, ws = null, recorder = null, liveStarted = null, elapsedTimer = null;
-    let curRoom = room;
+    let curRoom = room, meetingHandle = null;
     const $ = x => document.getElementById(x);
     $('cpJoin').onclick = e => copyText(join, e.target);
     $('cpShare').onclick = e => copyText(`🙏 ${curRoom.title}${curRoom.church ? ' — ' + curRoom.church : ''}\nJoin the live meeting here:\n${join}\nRoom code: ${id}`, e.target);
@@ -283,6 +283,10 @@ async function host(id) {
     };
     $('goLive').onclick = async () => {
       try {
+        if (meetingHandle && !meetingHandle.isJoined()) {
+          $('liveMsg').textContent = 'Joining the video meeting so branches can hear and talk with you…';
+          await meetingHandle.join();
+        }
         await ensureMic(false);
         const proto = location.protocol === 'https:' ? 'wss' : 'ws';
         ws = new WebSocket(`${proto}://${location.host}/ws/host/${id}?token=${encodeURIComponent(token)}`);
@@ -338,9 +342,9 @@ async function host(id) {
         $('recMsg').textContent = '';
       } catch (e) { $('recMsg').textContent = '⚠️ ' + e.message; }
     };
-    window.SoundRoomMeeting.mount($('hostMeeting'), {
+    meetingHandle = window.SoundRoomMeeting.mount($('hostMeeting'), {
       roomId: id, role: 'host', token, room,
-      defaultName: room.host || 'Host', defaultBranch: room.church || '',
+      defaultName: room.host || 'Host', defaultBranch: room.church || '', defaultCam: false,
       acquireMedia: async ({ video }) => ensureMic(!!video),
     });
   }
